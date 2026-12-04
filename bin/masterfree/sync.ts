@@ -22,7 +22,9 @@ function mkGate(host: string, port: number, gateId: string, stageOneTask: StageO
     await client.login({realm: INTRA_REALM_NAME})
     console.log('login successful', gateId, host, port)
     await stageOneTask.listenEntry(client, gateId)
+    await stageOneTask.refreshSessions(client, gateId)
   })
+  client.onclose(() => stageOneTask.entryLinkClosed(gateId))
   return client.connect()
 }
 
@@ -44,7 +46,9 @@ config.loadConfigFile(conf_config_file).then(async () => {
   await router.initRealm(INTRA_REALM_NAME, sysRealm)
   router.setLogTrace(true)
   const syncNodeIds = Object.keys(syncNodes)
-  const stageOneTask = new StageOneTask(sysRealm, conf_node_id, config.getSyncQuorum(), syncNodeIds)
+  const stageOneTask = new StageOneTask(sysRealm, conf_node_id, config.getSyncQuorum(), syncNodeIds, {
+    sessionLeaveGraceMs: config.getSessionLeaveGraceMs(conf_node_id),
+  })
   stageOneTask.startActualizePrefixTimer()
 
   console.log('SYNC_ID:', conf_node_id, 'Listening FOX port:', nodeConf.port)

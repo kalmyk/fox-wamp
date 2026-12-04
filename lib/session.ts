@@ -18,6 +18,7 @@ export class Session {
   private userDetails: any = {};
   private active: boolean = true; // not terminated
   private firstSendErrorMessageState?: string;
+  private disconnectHandler?: () => void;
 
   /**
    * trace commands
@@ -187,6 +188,27 @@ export class Session {
 
   public isActive(): boolean {
     return this.active;
+  }
+
+  // Internal API sessions (realm.buildApi(), realm.wampApi()) live as long as the process.
+  public isInternal(): boolean {
+    return this.getGateProtocol().startsWith('internal.');
+  }
+
+  // Set by the transport: closes the client connection, whose close handler then removes the
+  // session from the router.
+  public setDisconnectHandler(handler: () => void): void {
+    this.disconnectHandler = handler;
+  }
+
+  // Server-initiated disconnect (for example a committed SESSION_LEAVE in distributed mode).
+  // Without a transport handler the session just leaves its realm.
+  public disconnect(): Promise<any> {
+    if (this.disconnectHandler) {
+      this.disconnectHandler();
+      return Promise.resolve(true);
+    }
+    return this.cleanup();
   }
 
   public getGateProtocol(): string {

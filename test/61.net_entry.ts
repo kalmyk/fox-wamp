@@ -9,6 +9,8 @@ import { Config, setConfigInstance } from '../lib/masterfree/config'
 import { Event } from '../lib/masterfree/hyper.h'
 import { HyperClient } from '../lib/hyper/client'
 import { StageOneTask } from '../lib/masterfree/synchronizer'
+import { SharedSegmentBuffer } from '../lib/masterfree/net_sub'
+import { joinClient } from './helpers/client_session'
 
 describe('61.net-entry', function () {
   let
@@ -126,4 +128,149 @@ describe('61.net-entry', function () {
 
   })
 
+  // session-lifecycle-events group 2
+  describe('session events', () => {
+    let appRealm: BaseRealm
+    let keep: any[]
+    let syncBodies: any[]
+
+    beforeEach(async () => {
+      router.createRealm = (): BaseRealm => new BaseRealm(router, new NetEngine(netEngineMill))
+      appRealm = await router.getRealm('app')
+      keep = []
+      syncBodies = []
+      const spy = sysRealm.buildApi()
+      await spy.subscribe(Event.KEEP_ADVANCE_HISTORY + '.*', (event: any) => keep.push(event))
+      await spy.subscribe(Event.SESSION_JOIN, (body: any) => syncBodies.push(['join', body]))
+      await spy.subscribe(Event.SESSION_LEAVE, (body: any) => syncBodies.push(['leave', body]))
+    })
+
+    const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+
+    function resolveCurrentSegment (segment: string) {
+      const advanceStamp = netEngineMill.getRecentAdvanceSegment()
+      netEngineMill.advance_segment_resolved({ advanceOwner: 'E1', advanceStamp, segment })
+      // the next event opens a new segment, as after TRIM_ADVANCE_SEGMENT
+      ;(netEngineMill as any).curSegment = null
+      return advanceStamp
+    }
+
+    it('2.1 JOIN and LEAVE are saved to history before and after the session publishes', async () => {
+      const client = joinClient(appRealm)
+      const sid = client.session().getSid()
+      await client.publish('topic.a', { n: 1 })
+      await appRealm.leaveSession(client.session())
+      await settle()
+
+      const mine = keep.filter(e => e.sid === sid)
+      expect(mine.map(e => e.uri.join('.'))).to.deep.equal(['$fox.session.join', 'topic.a', '$fox.session.leave'])
+      expect(mine.map(e => e.advanceId.offset)).to.deep.equal([1, 2, 3])
+      expect(mine[0].opt).to.deep.equal({ session: 'join' })
+      expect(mine[2].opt).to.deep.equal({ session: 'leave' })
+      expect(mine[0].data).to.deep.equal({ entryId: 'E1', realm: 'app', sid })
+      expect(mine[0].realm).to.equal('app')
+
+      const stamp = netEngineMill.getRecentAdvanceSegment()
+      expect(syncBodies).to.deep.equal([
+        ['join', { entryId: 'E1', realm: 'app', sid, advanceStamp: stamp }],
+        ['leave', { entryId: 'E1', realm: 'app', sid, advanceStamp: stamp }],
+      ])
+    })
+
+    it('2.1 sessions on the intra (sys) realm emit nothing', async () => {
+      const internal = sysRealm.buildApi()
+      await sysRealm.leaveSession(internal.session())
+      await settle()
+      expect(keep).to.deep.equal([])
+      expect(syncBodies).to.deep.equal([])
+    })
+
+    it('2.1 internal API sessions on a client realm emit nothing', async () => {
+      const internal = appRealm.buildApi()
+      appRealm.api()
+      await appRealm.leaveSession(internal.session())
+      await settle()
+      expect(keep).to.deep.equal([])
+      expect(syncBodies).to.deep.equal([])
+    })
+
+    it('2.1 a retried segment re-sends its session bodies under the new stamp', async () => {
+      const client = joinClient(appRealm)
+      const oldStamp = netEngineMill.getRecentAdvanceSegment()
+      netEngineMill.event_advance_segment_failed({ advanceOwner: 'E1', advanceStamp: oldStamp, reason: 'test' })
+      await settle()
+      const newStamp = netEngineMill.getRecentAdvanceSegment()
+      expect(newStamp).to.be.greaterThan(oldStamp)
+      expect(syncBodies.map(([, b]) => b.advanceStamp)).to.deep.equal([oldStamp, newStamp])
+      expect(syncBodies[1][1].sid).to.equal(client.session().getSid())
+    })
+
+    it('2.2 live dispatch never delivers session events to subscribers', async () => {
+      const received: any[] = []
+      await appRealm.api().subscribe('#', (data: any, opt: any) => received.push(opt.topic))
+      netEngineMill.dispatchLiveEvents({
+        advanceOwner: 'E1', advanceStamp: 1, segment: 'seg1', origin: 'NDB1',
+        events: [
+          { eventId: 'seg1a1', realm: 'app', uri: ['$fox', 'session', 'join'], data: { entryId: 'E1', realm: 'app', sid: 's1' }, opt: { session: 'join' }, sid: 's1', shard: 0 },
+          { eventId: 'seg1a2', realm: 'app', uri: ['topic', 'a'], data: { kv: 1 }, opt: {}, sid: 's1', shard: 0 },
+          { eventId: 'seg1a3', realm: 'app', uri: ['$fox', 'session', 'leave'], data: { entryId: 'E1', realm: 'app', sid: 's1' }, opt: { session: 'leave' }, sid: 's1', shard: 0 },
+        ],
+      })
+      await settle()
+      expect(received).to.deep.equal(['topic.a'])
+    })
+
+    it('2.2 history replay skips session events even on their exact URI', async () => {
+      const buffer = new SharedSegmentBuffer()
+      ;(buffer as any).appendEvents([
+        { eventId: 'seg1a1', shardTag: 0, uri: ['$fox', 'session', 'join'], data: {}, opt: { session: 'join' } },
+        { eventId: 'seg1a2', shardTag: 0, uri: ['$fox', 'session', 'join'], data: { kv: 1 }, opt: {} },
+      ])
+      ;(buffer as any).done = true
+      const rows: any[] = []
+      await buffer.drainUntil(null, ['$fox', 'session', 'join'], row => rows.push(row.qid))
+      expect(rows).to.deep.equal(['seg1a2'])
+    })
+
+    it('2.3 SESSION_SNAPSHOT lists a session only once its JOIN segment has resolved', async () => {
+      const callSnapshot = () => sysApi.callrpc(Event.SESSION_SNAPSHOT, {})
+
+      const client = joinClient(appRealm)
+      const sid = client.session().getSid()
+      let snapshot = await callSnapshot()
+      expect(snapshot.sessions).to.deep.equal([])
+      const joinStamp = netEngineMill.getRecentAdvanceSegment()
+      expect(snapshot.resolvedStamp).to.be.lessThan(joinStamp)
+
+      resolveCurrentSegment('seg1')
+      snapshot = await callSnapshot()
+      expect(snapshot).to.deep.equal({ entryId: 'E1', resolvedStamp: joinStamp, sessions: [{ realm: 'app', sid }] })
+
+      await appRealm.leaveSession(client.session())
+      snapshot = await callSnapshot()
+      expect(snapshot.sessions).to.deep.equal([{ realm: 'app', sid }], 'LEAVE not resolved yet')
+
+      resolveCurrentSegment('seg2')
+      snapshot = await callSnapshot()
+      expect(snapshot.sessions).to.deep.equal([])
+    })
+
+    it('2.3 a LEAVE resolving before its JOIN leaves the session out of the snapshot', async () => {
+      const client = joinClient(appRealm)
+      const joinStamp = netEngineMill.getRecentAdvanceSegment()
+      ;(netEngineMill as any).curSegment = null
+      await new Promise(resolve => setTimeout(resolve, 2)) // next segment gets a newer stamp
+      await appRealm.leaveSession(client.session())
+      const leaveStamp = netEngineMill.getRecentAdvanceSegment()
+      expect(leaveStamp).to.be.greaterThan(joinStamp)
+
+      netEngineMill.advance_segment_resolved({ advanceOwner: 'E1', advanceStamp: leaveStamp, segment: 'seg2' })
+      let snapshot = netEngineMill.getSessionSnapshot()
+      expect(snapshot.resolvedStamp).to.be.lessThan(joinStamp, 'the JOIN segment is still open')
+      netEngineMill.advance_segment_resolved({ advanceOwner: 'E1', advanceStamp: joinStamp, segment: 'seg1' })
+      snapshot = netEngineMill.getSessionSnapshot()
+      expect(snapshot.sessions).to.deep.equal([])
+      expect(snapshot.resolvedStamp).to.equal(leaveStamp)
+    })
+  })
 })

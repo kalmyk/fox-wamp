@@ -137,6 +137,8 @@ Any KV-node whose `dbNodes.storage` patterns match a committed event's realm and
 
 > Scope: these invariants apply to Entry, Sync (StageOne), and NDB Storage (StageTwo) nodes only. A KV-node participates in none of them; its per-realm projection state is bounded by the realms actually matched by its own `dbNodes.storage` patterns, not by advance-id or segment volume — see the "KV-Node Position in the Message Lifecycle" requirement below.
 
+> Scope (sync session sets, `session-lifecycle-events`): besides its voting entries, a sync node holds one live-session set per entry (`SyncSessionTracker`). "No heap accumulation" still applies to the voting entries. The session sets are excluded from it and are bounded by the sessions currently joined: a set is empty once every session of the entry has a resolved `SESSION_LEAVE`. Session bodies waiting for their segment are dropped when the segment resolves, or when a newer stamp of the same entry resolves.
+
 ---
 
 ## Timeout Configuration
@@ -144,6 +146,7 @@ Any KV-node whose `dbNodes.storage` patterns match a committed event's realm and
 | Parameter | Stage | Default | Meaning |
 |-----------|-------|---------|---------|
 | `timeoutMs` | StageTwo | 30 000 ms | Max age of a voting entry before lazy eviction triggers `ADVANCE_SEGMENT_FAILED` |
+| `sessionLeaveGraceMs` | Sync (lost-entry detection) | 0 (off) | How long a sync node's link to an entry stays down, without a reconnect and a successful session snapshot, before it declares the entry lost and proposes the entry's `SESSION_LEAVE` segment. Cluster-wide in the config root, overridable per `syncNodes.<id>`. The proposer re-sends after each further period while the entry stays lost. |
 
 `StageTwoTask` accepts an optional `options.timeoutMs` constructor argument to override the default. `StageOneTask` has no timeout — stale entries are cleaned up by the monotonic `recentAdvanceSegment` advance.
 

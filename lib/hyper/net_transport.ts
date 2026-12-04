@@ -30,6 +30,7 @@ export function listenHyperNetServer(gate: FoxGate, options: net.ListenOptions):
   const _server = net.createServer((socket) => {
     const session = router.createSession();
     session.setGateProtocol('hyper.net');
+    session.setDisconnectHandler(() => socket.destroy());
     const socketWriter = new HyperNetWriter(socket, session, router);
     const decodeStream = msgpack.createDecodeStream();
 
@@ -70,6 +71,7 @@ export class HyperNetClient extends RemoteHyperClient {
   private reconnectDelay: number;
   private conf: HyperNetClientOptions;
   private _connectResolve: ((val: this) => void) | null = null;
+  private closeCallbacks: Array<() => void> = [];
 
   constructor(params: HyperNetClientOptions) {
     const socket = new net.Socket();
@@ -117,6 +119,9 @@ export class HyperNetClient extends RemoteHyperClient {
     this.socket.on('close', () => {
       console.log('HyperNetClient:Connection closed');
       if (this.isClosing) return;
+      for (const callback of this.closeCallbacks) {
+        callback();
+      }
       if (this.maxReconnectAttempts < 0 || this.reconnectAttempts < this.maxReconnectAttempts) {
         this.reconnectAttempts++;
         console.log('Reconnecting...', this.conf);
@@ -137,6 +142,12 @@ export class HyperNetClient extends RemoteHyperClient {
       this._connectResolve = resolve;
       this.socket.connect(this.conf.port, this.conf.host);
     });
+  }
+
+  // Called each time the socket closes, other than by close(): a lost link, or a failed
+  // reconnect attempt. The client keeps reconnecting on its own.
+  onclose(callback: () => void): void {
+    this.closeCallbacks.push(callback);
   }
 
   close(): void {

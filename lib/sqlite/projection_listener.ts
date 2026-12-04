@@ -9,6 +9,7 @@ import { getPayload, validatePayload, SchemaValidationError } from '../schema_va
 import { getMergedBody } from '../tools'
 import { unSerializeData } from '../realm'
 import { ProduceId } from '../masterfree/makeid'
+import { isSessionEvent } from '../masterfree/hyper.h'
 import { forEachRealm } from './history'
 import { RealmHistorySource, LocalDbHistorySource } from './realm_history_source'
 
@@ -26,6 +27,8 @@ export class KvProjection {
   }
 
   async applyEvent(record: CommittedSegmentRecord): Promise<string | null> {
+    // Session events are history-only records; they never change a projection.
+    if (isSessionEvent(record.opt)) return null
     if (!record.opt.retain) return null
 
     // Verify URI match

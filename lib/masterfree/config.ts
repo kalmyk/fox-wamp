@@ -57,6 +57,21 @@ export class Config {
     return result
   }
 
+  // Grace period before a sync node declares a disconnected entry lost and proposes its
+  // synthetic SESSION_LEAVE segment. A syncNodes.<id> value overrides the cluster-wide one.
+  // 0 or absent means detection is off.
+  getSessionLeaveGraceMs (syncNodeId?: string): number {
+    const node = syncNodeId && this.config.syncNodes ? this.config.syncNodes[syncNodeId] : undefined
+    const value = node && node.sessionLeaveGraceMs !== undefined
+      ? node.sessionLeaveGraceMs
+      : this.config.sessionLeaveGraceMs
+    if (value === undefined || value === null) return 0
+    if (!Number.isFinite(value) || value < 0) {
+      throw Error(`sessionLeaveGraceMs must be a non-negative number, got ${value}`)
+    }
+    return value
+  }
+
   getSyncQuorum () {
     return this.config.syncQuorum || 2
   }

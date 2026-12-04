@@ -33,6 +33,7 @@ export function HyperWSServer(gate: FoxGate, options: WebSocket.ServerOptions): 
   wss.on('connection', (ws: WebSocket) => {
     const session = router.createSession();
     session.setGateProtocol('hyper.ws');
+    session.setDisconnectHandler(() => ws.close());
     const socketWriter = new HyperWSWriter(ws, session, router);
 
     ws.on('message', (data: WebSocket.Data) => {

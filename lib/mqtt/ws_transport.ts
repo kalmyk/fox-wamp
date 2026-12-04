@@ -51,6 +51,7 @@ export default class WsMqttServer extends WebSocket.Server {
     this.on('connection', (wsclient: WebSocket) => {
       const session = router.createSession();
       session.setGateProtocol('mqtt.web.socket');
+      session.setDisconnectHandler(() => wsclient.close());
       const mqttSocketWriter = new MqttSocketWriter(wsclient, session, router);
 
       wsclient.on('close', () => {

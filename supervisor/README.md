@@ -33,6 +33,25 @@ $ foxctl --host 127.0.0.1 --port 1765 --realm myapp kv list
 - The node connects to every entry in `entryNodes`; one connection feeds it at a time and the others are standby.
 - Activating a projection fetches the realm's existing history from the storage nodes before it goes online.
 
+## session events and lost entries
+Every entry records client sessions joining and leaving its realms as `SESSION_JOIN` / `SESSION_LEAVE` history events (reserved URIs `$fox.session.join` / `$fox.session.leave`). They get voted event ids like any publish, but subscribers and KV projections never receive them. Internal API sessions and sessions on the `sys` realm emit nothing.
+
+Sync nodes keep the live sessions of each entry, rebuilt from the entry's `SESSION_SNAPSHOT` on every connect. When a sync node loses its connection to an entry for longer than `sessionLeaveGraceMs`, it declares the entry lost and proposes one segment on its behalf, holding a `SESSION_LEAVE` for each of its sessions. The segment commits only when a quorum of sync nodes has lost the entry; a sync node that still sees the entry refuses to vote. Detection is off by default (`0` or absent). Turn it on only once every sync and storage node runs a version that supports it:
+```json
+{
+    "syncQuorum": 2,
+    "sessionLeaveGraceMs": 10000,
+    "syncNodes" : {
+        "S1": { "host": "127.0.0.1", "port": "1745"},
+        "S2": { "host": "127.0.0.1", "port": "1746", "sessionLeaveGraceMs": 15000 },
+        "S3": { "host": "127.0.0.1", "port": "1747"}
+    }
+}
+```
+- The top-level value applies to every sync node; a `syncNodes.<id>.sessionLeaveGraceMs` overrides it for that node.
+- An entry that was declared lost disconnects all its client sessions when it reconnects to sync; clients reconnect and join again. A committed `SESSION_LEAVE` for a session that is still connected also disconnects it.
+- Known gap: with replicated shards (as in `config.json`, where each shard is on two `eventNodes`), the copies of the lost-entry segment can hold different sessions under the same event ids if proposers' records race the vote. Follow-up segments close any session that was missed. See `openspec/changes/session-lifecycle-events/design.md`, Risks.
+
 # blueprint
 Yes, I know about snowflake-id
 

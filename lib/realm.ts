@@ -1203,8 +1203,9 @@ export class BaseRealm extends EventEmitter {
 
   buildApi(): HyperClient {
     const session = this.getRouter().createSession()
-    this.joinSession(session)
+    // set before joining, so realm SESSION_JOIN listeners can tell an internal session apart
     session.setGateProtocol('internal.hyper.api')
+    this.joinSession(session)
 
     const api = new HyperClient(this, new HyperApiContext(this.getRouter(), session, this));
     api.setSession(session);

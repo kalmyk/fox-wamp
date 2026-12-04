@@ -111,4 +111,82 @@ describe('62.synchronizer', function () {
   it('stage-two resolve', async () => {
 
   })
+
+  // session-lifecycle-events 3.2
+  describe('session tracking', () => {
+    const body = (sid: string, advanceStamp: number, realm = 'app') => ({ entryId: 'E1', realm, sid, advanceStamp })
+    const join = (sid: string, stamp: number, realm?: string) => api.publish(Event.SESSION_JOIN, body(sid, stamp, realm))
+    const leave = (sid: string, stamp: number, realm?: string) => api.publish(Event.SESSION_LEAVE, body(sid, stamp, realm))
+    const resolve = (advanceStamp: number, advanceOwner = 'E1') =>
+      api.publish(Event.ADVANCE_SEGMENT_RESOLVED, { advanceOwner, advanceStamp, segment: 'seg' + advanceStamp })
+    const tracker = () => stageOne.getSessionTracker()
+
+    it('adds a session only when its JOIN segment resolves', async () => {
+      await join('s1', 10)
+      expect(tracker().getSessions('E1')).to.deep.equal([])
+      expect(tracker().getPendingCount('E1')).to.equal(1)
+
+      await resolve(10)
+      expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's1' }])
+      expect(tracker().getPendingCount()).to.equal(0)
+    })
+
+    it('removes a session when its LEAVE segment resolves', async () => {
+      await join('s1', 10)
+      await join('s2', 10, 'other')
+      await resolve(10)
+      await leave('s1', 11)
+      expect(tracker().getSessionCount('E1')).to.equal(2)
+      await resolve(11)
+      expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'other', sid: 's2' }])
+    })
+
+    it('a JOIN and LEAVE in one segment leave nothing behind', async () => {
+      await join('s1', 10)
+      await leave('s1', 10)
+      await resolve(10)
+      expect(tracker().getSessionCount()).to.equal(0)
+    })
+
+    it('never adds a session whose segment never resolves, and drops its pending body', async () => {
+      await join('lost', 10)
+      await join('s2', 11)
+      await resolve(11)
+      expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's2' }])
+      expect(tracker().getPendingCount()).to.equal(0)
+    })
+
+    it('keeps pending bodies of newer stamps and of other owners', async () => {
+      await join('s1', 10)
+      await join('s2', 12)
+      await api.publish(Event.SESSION_JOIN, { entryId: 'E2', realm: 'app', sid: 'x', advanceStamp: 5 })
+      await resolve(11)
+      expect(tracker().getPendingCount('E1')).to.equal(1)
+      expect(tracker().getPendingCount('E2')).to.equal(1)
+      await resolve(12)
+      expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's2' }])
+    })
+
+    it('applies a body that arrives after its own resolution', async () => {
+      await resolve(10)
+      await join('s1', 10)
+      expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's1' }])
+      expect(tracker().getPendingCount()).to.equal(0)
+    })
+
+    it('ignores the repeat of a resolution from another storage node', async () => {
+      await join('s1', 10)
+      await resolve(10)
+      await leave('s1', 11)
+      await resolve(10)
+      expect(tracker().getSessionCount('E1')).to.equal(1)
+      expect(tracker().getPendingCount('E1')).to.equal(1)
+    })
+
+    it('a LEAVE for an unknown sid is a no-op', async () => {
+      await leave('ghost', 10)
+      await resolve(10)
+      expect(tracker().getSessionCount()).to.equal(0)
+    })
+  })
 })
