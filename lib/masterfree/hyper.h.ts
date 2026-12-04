@@ -30,6 +30,44 @@ export enum Event {
   // listenEntry like every other segment event, every connected entry — live-tail delivery of
   // newly-committed events feeding NetEngineMill.dispatchLiveEvents() -> disperseToSubs().
   SEGMENT_COMMITTED = 'segment-committed',
+
+  // entry -> sync (piped by StageOneTask.listenEntry): body of a session event the entry also
+  // saved to its current segment. Sync holds it pending until that segment resolves.
+  SESSION_JOIN = 'SESSION_JOIN',
+  SESSION_LEAVE = 'SESSION_LEAVE',
+
+  // RPC served by the entry on its sys realm; sync calls it on every connect.
+  SESSION_SNAPSHOT = 'SESSION_SNAPSHOT',
+
+  // storage -> sync: a segment proposed by sync on behalf of a lost entry has committed
+  // (body: BODY_SEGMENT_COMMITTED). Sync drops the committed sessions and proposes a follow-up
+  // for any it still holds. Separate from SEGMENT_COMMITTED so sync never receives regular bodies.
+  SYNTHETIC_SEGMENT_COMMITTED = 'synthetic-segment-committed',
+}
+
+// Reserved URIs of session events in event history. They are never dispatched to client
+// subscribers nor applied by projections: check with isSessionEvent(opt).
+export const SESSION_JOIN_URI = ['$fox', 'session', 'join']
+export const SESSION_LEAVE_URI = ['$fox', 'session', 'leave']
+
+export type SessionEventKind = 'join' | 'leave'
+
+// Markers carried in the `opt` of a session event record.
+export type SessionEventOpt = {
+  session: SessionEventKind
+  // Set on records of a segment proposed by sync on behalf of a lost entry.
+  synthetic?: boolean
+  // Id of the sync node that proposed the synthetic record.
+  proposer?: string
+}
+
+export function isSessionEvent (opt: any): boolean {
+  return opt !== null && typeof opt === 'object' &&
+    (opt.session === 'join' || opt.session === 'leave')
+}
+
+export function isSyntheticEvent (opt: any): boolean {
+  return opt !== null && typeof opt === 'object' && opt.synthetic === true
 }
 
 export namespace Event {
@@ -63,6 +101,33 @@ export type BODY_INIT_ENTRY_ACCEPTED = {
   syncNodeId: string
   advanceOwner: string
   lastSeenAdvanceId: number
+  // Highest stamp of a synthetic LEAVE segment this sync node saw *committed* for the entry.
+  // lastSeenAdvanceId cannot serve as the fencing signal: a proposer also raises it for a
+  // synthetic draft that never resolves (session-lifecycle-events D7).
+  syntheticResolvedStamp?: number
+}
+
+// Body of SESSION_JOIN / SESSION_LEAVE, both on the sync link and as the data of the
+// history record on SESSION_JOIN_URI / SESSION_LEAVE_URI.
+export type BODY_SESSION_EVENT = {
+  entryId: string
+  realm: string
+  sid: string
+  // Segment the entry saved the record in; sync applies the body when it resolves.
+  advanceStamp: number
+}
+
+export type SessionSnapshotItem = {
+  realm: string
+  sid: string
+}
+
+// Result of SESSION_SNAPSHOT: sessions whose JOIN segment has resolved on the entry.
+export type SessionSnapshotResult = {
+  entryId: string
+  // Highest stamp the entry has seen resolved; sync keeps pending items of newer stamps.
+  resolvedStamp: number
+  sessions: SessionSnapshotItem[]
 }
 
 export type BODY_STORAGE_NODE_CONNECTED = {
@@ -93,6 +158,8 @@ export type BODY_GENERATE_DRAFT = {
   advanceOwner: string // TODO: origin / relay
   advanceStamp: number
   shardTag: number
+  // A segment sync proposes on behalf of a lost entry (session-lifecycle-events D4/D5).
+  synthetic?: boolean
 }
 
 export type BODY_PICK_CHALLENGER = {
@@ -101,6 +168,7 @@ export type BODY_PICK_CHALLENGER = {
   shardTag: number
   draftOwner: string
   draftId: ComplexId
+  synthetic?: boolean
 }
 
 export type BODY_KEEP_ADVANCE_HISTORY = {

@@ -8,7 +8,7 @@ import { DbFactory } from '../sqlite/dbfactory'
 import { withWriteLock } from '../sqlite/db_lock'
 import { createStorageRegistryTables } from '../sqlite/storage_registry'
 import { insertSegmentOver, updateSegmentResolved, computeUriCrc, listResolvedSegmentIdsForShard } from '../sqlite/segment_registry'
-import { Event, BODY_KEEP_ADVANCE_HISTORY, BODY_TRIM_ADVANCE_SEGMENT, BODY_BEGIN_ADVANCE_SEGMENT, BODY_ADVANCE_SEGMENT_RESOLVED, BODY_ADVANCE_SEGMENT_OVER, BODY_GENERATE_DRAFT, BODY_STORAGE_NODE_CONNECTED, HistoryFetchRequest, HistoryFetchProgress, HistoryEvent } from './hyper.h'
+import { Event, BODY_KEEP_ADVANCE_HISTORY, BODY_TRIM_ADVANCE_SEGMENT, BODY_BEGIN_ADVANCE_SEGMENT, BODY_ADVANCE_SEGMENT_RESOLVED, BODY_ADVANCE_SEGMENT_OVER, BODY_GENERATE_DRAFT, BODY_STORAGE_NODE_CONNECTED, HistoryFetchRequest, HistoryFetchProgress, HistoryEvent, isSyntheticEvent } from './hyper.h'
 
 export { SEGMENT_COMMITTED, CommittedSegmentRecord, CommittedSegmentEvent, SegmentCommittedSource } from './segment_types'
 
@@ -37,6 +37,38 @@ export class HistoryBuffer {
   }
 }
 
+// Buffer of a segment that sync proposed on behalf of a lost entry (session-lifecycle-events
+// D6). Several sync nodes send their own LEAVE batches for the same segment, so bodies are keyed
+// by (realm, sid), repeats are ignored, and there is no offset check: the committed content is
+// the union, ordered by (realm, sid).
+export class SyntheticHistoryBuffer extends HistoryBuffer {
+  private byKey: Map<string, BODY_KEEP_ADVANCE_HISTORY> = new Map()
+
+  addEvent (event: BODY_KEEP_ADVANCE_HISTORY) {
+    const key = event.realm + '\u0000' + event.sid
+    if (this.byKey.has(key)) {
+      return
+    }
+    // Replicas of the shard may receive the batch from different proposers: store what they
+    // all agree on, without the proposer id.
+    this.byKey.set(key, { ...event, opt: { session: event.opt.session, synthetic: true } })
+  }
+
+  getContent (): Array<BODY_KEEP_ADVANCE_HISTORY> {
+    return Array.from(this.byKey.entries())
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([, event]) => event)
+  }
+
+  count (): number {
+    return this.byKey.size
+  }
+}
+
+// How many committed synthetic segments are remembered, to drop bodies of proposers that
+// arrive after the commit.
+const RECENT_SYNTHETIC_LIMIT = 256
+
 import { SEGMENT_COMMITTED, CommittedSegmentRecord, CommittedSegmentEvent } from './segment_types'
 
 export type EventNodeConfig = { shards: number[] }
@@ -51,6 +83,7 @@ export class EventStorageTask {
   private ownedTopics: string[] = []
   private nodeId: string
   private shards: number[]
+  private committedSynthetic: Set<string> = new Set()
 
   constructor (sysRealm: BaseRealm, dbFactory: DbFactory, shardConfig: EventNodeConfig, nodeId: string) {
     this.sysRealm = sysRealm
@@ -117,6 +150,9 @@ export class EventStorageTask {
         if (result.events.length > 0) {
           this.api.publish(Event.SEGMENT_COMMITTED, result, { exclude_me: false })
         }
+        if (result.events.some(e => isSyntheticEvent(e.opt))) {
+          this.api.publish(Event.SYNTHETIC_SEGMENT_COMMITTED, result, { exclude_me: false })
+        }
       }).catch((err) => {
         console.error("Error in commit_segment:", err)
       })
@@ -175,8 +211,18 @@ export class EventStorageTask {
   }
 
   async listenStageOne(client: HyperClient) {
+    // Sync publishes the bodies of a synthetic segment on its own realm, since the lost entry
+    // can no longer send them (session-lifecycle-events D4).
+    for (const topic of this.ownedTopics) {
+      await client.pipe(this.api, topic, {exclude_me: false})
+    }
     // export GENERATE_DRAFT to all sync hosts
     await this.api.pipe(client, Event.GENERATE_DRAFT, {exclude_me: false})
+    // Sync applies an entry's pending session bodies once their segment resolves
+    // (session-lifecycle-events D2). Every storage node exports its copy; sync applies a
+    // resolution once and ignores the repeats.
+    await this.api.pipe(client, Event.ADVANCE_SEGMENT_RESOLVED, {exclude_me: false})
+    await this.api.pipe(client, Event.SYNTHETIC_SEGMENT_COMMITTED, {exclude_me: false})
   }
 
   getHystoryBuffer(segment: string, shard: number): HistoryBuffer {
@@ -189,11 +235,31 @@ export class EventStorageTask {
   }
 
   async event_keep_advance_history (event: BODY_KEEP_ADVANCE_HISTORY) {
+    if (isSyntheticEvent(event.opt)) {
+      return this.event_keep_synthetic_history(event)
+    }
     let buffer = this.getHystoryBuffer(event.advanceOwner + ':' + event.advanceId.segment, event.shard)
     buffer.addEvent(event)
     if (buffer.count() !== event.advanceId.offset) {
       console.error('serment position is not equal', buffer.count(), event.advanceId.offset)
     }
+    await this.ensureRealm(event.realm)
+  }
+
+  async event_keep_synthetic_history (event: BODY_KEEP_ADVANCE_HISTORY) {
+    const key = event.advanceOwner + ':' + event.advanceId.segment
+    if (this.committedSynthetic.has(key)) {
+      return // a proposer's body arriving after the commit; its sids go to a follow-up segment
+    }
+    let buffer = this.bufferToWrite.get(key)
+    if (!buffer) {
+      buffer = new SyntheticHistoryBuffer(event.shard)
+      this.bufferToWrite.set(key, buffer)
+    } else if (!(buffer instanceof SyntheticHistoryBuffer)) {
+      console.error('synthetic body for a regular segment, dropped [', key, ']')
+      return
+    }
+    buffer.addEvent(event)
     await this.ensureRealm(event.realm)
   }
 
@@ -210,6 +276,14 @@ export class EventStorageTask {
     let buffer = this.bufferToWrite.get(key)
     let events: CommittedSegmentRecord[] = []
     if (buffer) {
+      if (buffer instanceof SyntheticHistoryBuffer) {
+        // Closed before the write, so a body arriving meanwhile is dropped, not silently lost
+        // from a buffer whose content was already read.
+        this.committedSynthetic.add(key)
+        if (this.committedSynthetic.size > RECENT_SYNTHETIC_LIMIT) {
+          this.committedSynthetic.delete(this.committedSynthetic.values().next().value!)
+        }
+      }
       const db = this.dbFactory.getMainDb()
       events = await withWriteLock(db, () => this.dbSaveSegment(buffer!, segment, advanceOwner, advanceStamp), { label: 'storage.dbSaveSegment' })
       this.bufferToWrite.delete(key)

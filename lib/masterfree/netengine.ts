@@ -1,8 +1,10 @@
-import { ActorPush, BaseRealm, BaseEngine, makeDataSerializable, unSerializeData } from '../realm'
+import { BaseRealm, BaseEngine, IActorPush, makeDataSerializable, unSerializeData } from '../realm'
+import { Session } from '../session'
+import { REALM_CREATED, SESSION_JOIN as REALM_SESSION_JOIN, SESSION_LEAVE as REALM_SESSION_LEAVE } from '../messages'
 import { Router } from '../router'
 import { HyperClient } from '../hyper/client'
 import { MemKeyValueStorage } from '../mono/memkv'
-import { AdvanceOffsetId, Event, INTRA_REALM_NAME, TOTAL_SHARDS_COUNT, BODY_BEGIN_ADVANCE_SEGMENT, BODY_KEEP_ADVANCE_HISTORY, BODY_TRIM_ADVANCE_SEGMENT, BODY_ADVANCE_SEGMENT_OVER, BODY_ADVANCE_SEGMENT_FAILED, BODY_ADVANCE_SEGMENT_RESOLVED, BODY_INIT_ENTRY_ACCEPTED, BODY_SEGMENT_COMMITTED } from './hyper.h'
+import { AdvanceOffsetId, Event, INTRA_REALM_NAME, TOTAL_SHARDS_COUNT, BODY_BEGIN_ADVANCE_SEGMENT, BODY_KEEP_ADVANCE_HISTORY, BODY_TRIM_ADVANCE_SEGMENT, BODY_ADVANCE_SEGMENT_OVER, BODY_ADVANCE_SEGMENT_FAILED, BODY_ADVANCE_SEGMENT_RESOLVED, BODY_INIT_ENTRY_ACCEPTED, BODY_SEGMENT_COMMITTED, BODY_SESSION_EVENT, SESSION_JOIN_URI, SESSION_LEAVE_URI, SessionEventKind, SessionSnapshotResult, isSessionEvent } from './hyper.h'
 import { keyId } from './makeid'
 import { NetSubStatusFactory, SharedSegmentBuffer, SeenEventWindow } from './net_sub'
 import EventEmitter from 'events'
@@ -10,9 +12,63 @@ import EventEmitter from 'events'
 export { TOTAL_SHARDS_COUNT }
 export const INIT_ADVANCE_SEGMENTS_COMPLETED = 'init-advance-segments-completed'
 
+// History record of a session joining or leaving a realm of this entry (session-lifecycle-events
+// D1). It rides the entry's current segment like a client publish, so it gets an advance id and
+// a voted event id, but it has no client to acknowledge.
+export class SessionEventActor implements IActorPush {
+  private eventId: string | null = null
+
+  constructor (
+    readonly kind: SessionEventKind,
+    readonly entryId: string,
+    readonly realm: string,
+    readonly sid: string
+  ) {}
+
+  getUri (): string[] {
+    return this.kind === 'join' ? SESSION_JOIN_URI : SESSION_LEAVE_URI
+  }
+
+  getOpt (): any {
+    return { session: this.kind }
+  }
+
+  getSid (): string {
+    return this.sid
+  }
+
+  getData (): any {
+    return { entryId: this.entryId, realm: this.realm, sid: this.sid }
+  }
+
+  getEventId (): string | null {
+    return this.eventId
+  }
+
+  setEventId (eventId: string | null): void {
+    this.eventId = eventId
+  }
+
+  getEvent (): any {
+    return { qid: this.eventId, uri: this.getUri(), data: this.getData(), opt: this.getOpt(), sid: this.sid }
+  }
+
+  confirm (): void { }
+
+  rejectCmd (errorCode: string, text?: string): void {
+    console.error('session event rejected:', this.kind, this.realm, this.sid, errorCode, text)
+  }
+
+  isActive (): boolean {
+    return true
+  }
+}
+
+const sessionKey = (realm: string, sid: string) => realm + '\u0000' + sid
+
 export class HistorySegment {
 
-  private content: Map<number,ActorPush> = new Map()
+  private content: Map<number,IActorPush> = new Map()
   private advanceStamp: number
   private offsetGenerator: number = 0
   private shardTag: number = 0
@@ -34,13 +90,13 @@ export class HistorySegment {
     return [Event.keepAdvanceHistoryTopic(this.shardTag)]
   }
 
-  addActorPush (actor: ActorPush): AdvanceOffsetId {
+  addActorPush (actor: IActorPush): AdvanceOffsetId {
     this.offsetGenerator++
     this.content.set(this.offsetGenerator, actor)
     return { segment: this.advanceStamp, offset: this.offsetGenerator }
   }
 
-  fetchActor (advanceId: AdvanceOffsetId): ActorPush | undefined {
+  fetchActor (advanceId: AdvanceOffsetId): IActorPush | undefined {
     if (advanceId.segment !== this.advanceStamp) {
       throw Error("advance is not identical " + advanceId.segment + " " + this.advanceStamp)
     }
@@ -55,7 +111,7 @@ export class HistorySegment {
     return this.advanceStamp
   }
 
-  getAllActors(): ActorPush[] {
+  getAllActors(): IActorPush[] {
     return Array.from(this.content.values())
   }
 }
@@ -78,7 +134,7 @@ export class NetEngine extends BaseEngine {
   }
 
   // @return promise
-  doPush (actor: ActorPush) {
+  doPush (actor: IActorPush) {
     return this.netEngineMill.saveHistory(actor, this.getRealmName())
   }
 
@@ -105,6 +161,12 @@ export class NetEngineMill extends EventEmitter {
   private netSubStatusFactory: NetSubStatusFactory
   private realmBuffers: Map<string, SharedSegmentBuffer> = new Map()
   private seenDispatchedEvents: SeenEventWindow = new SeenEventWindow()
+  // Sessions whose JOIN segment has resolved and whose LEAVE has not (served by SESSION_SNAPSHOT).
+  private resolvedSessions: Map<string, { realm: string, sid: string }> = new Map()
+  // LEAVEs that resolved before their JOIN (segments of one entry may resolve out of order).
+  private leftBeforeJoin: Set<string> = new Set()
+  // Highest committed synthetic LEAVE stamp this entry has already fenced itself for (D7).
+  private fencedSyntheticStamp: number = 0
 
   constructor (router: Router, configQuorum: number) {
     super()
@@ -134,6 +196,99 @@ export class NetEngineMill extends EventEmitter {
     this.sysApi.subscribe(Event.SEGMENT_COMMITTED, (body: BODY_SEGMENT_COMMITTED) => {
       this.dispatchLiveEvents(body)
     })
+
+    this.sysApi.register(Event.SESSION_SNAPSHOT, async () => this.getSessionSnapshot())
+
+    this.router.on(REALM_CREATED, (realm: BaseRealm, realmName: string) => {
+      this.trackRealmSessions(realm, realmName)
+    })
+  }
+
+  // Session events are emitted only for client sessions on client realms: never for the
+  // intra (sys) realm, nor for internal API sessions, which live as long as the process and
+  // which a committed LEAVE could not disconnect.
+  trackRealmSessions (realm: BaseRealm, realmName: string) {
+    if (realmName === INTRA_REALM_NAME) {
+      return
+    }
+    realm.on(REALM_SESSION_JOIN, (session: Session) => {
+      if (!session.isInternal()) {
+        this.emitSessionEvent('join', realmName, session.getSid())
+      }
+    })
+    realm.on(REALM_SESSION_LEAVE, (session: Session) => {
+      if (!session.isInternal()) {
+        this.emitSessionEvent('leave', realmName, session.getSid())
+      }
+    })
+  }
+
+  // A committed SESSION_LEAVE for one of this entry's sessions that is still connected locally
+  // (a race at the end of the grace period, a false-positive detection): history wins.
+  disconnectSession (realmName: string, sid: string): boolean {
+    const session = this.router.findRealm(realmName)?.getSession(sid)
+    if (!session || session.isInternal()) {
+      return false
+    }
+    console.warn(`entry ${this.router.getId()}: committed SESSION_LEAVE for connected session ${realmName}/${sid}, disconnecting`)
+    session.disconnect().catch(err => console.error('disconnect failed', sid, err))
+    return true
+  }
+
+  disconnectAllClientSessions (): number {
+    let count = 0
+    for (const session of Array.from(this.router._sessions.values())) {
+      if (session.realm && session.realm !== this.sysRealm && !session.isInternal()) {
+        session.disconnect().catch(err => console.error('disconnect failed', session.getSid(), err))
+        count++
+      }
+    }
+    return count
+  }
+
+  // Saves the session event to the current segment (history) and sends its body to sync, which
+  // applies it once that segment resolves (design D1/D2).
+  emitSessionEvent (kind: SessionEventKind, realmName: string, sid: string) {
+    const actor = new SessionEventActor(kind, this.router.getId(), realmName, sid)
+    const saved = this.saveHistory(actor, realmName)
+    this.publishSessionBody(actor, this.getSegment().getAdvanceStamp())
+    return saved
+  }
+
+  private publishSessionBody (actor: SessionEventActor, advanceStamp: number) {
+    const body: BODY_SESSION_EVENT = {
+      entryId: actor.entryId,
+      realm: actor.realm,
+      sid: actor.sid,
+      advanceStamp,
+    }
+    this.sysApi.publish(actor.kind === 'join' ? Event.SESSION_JOIN : Event.SESSION_LEAVE, body)
+  }
+
+  private applyResolvedSessionEvent (actor: SessionEventActor) {
+    const key = sessionKey(actor.realm, actor.sid)
+    if (actor.kind === 'join') {
+      if (this.leftBeforeJoin.delete(key)) {
+        return
+      }
+      this.resolvedSessions.set(key, { realm: actor.realm, sid: actor.sid })
+    } else if (!this.resolvedSessions.delete(key)) {
+      this.leftBeforeJoin.add(key)
+    }
+  }
+
+  // Every segment of this entry with a stamp up to resolvedStamp has resolved, so sync can drop
+  // pending session bodies of those stamps and keep newer ones (design D3).
+  getSessionSnapshot (): SessionSnapshotResult {
+    let resolvedStamp = this.recentAdvanceStamp
+    for (const stamp of this.localSegments.keys()) {
+      resolvedStamp = Math.min(resolvedStamp, stamp - 1)
+    }
+    return {
+      entryId: this.router.getId(),
+      resolvedStamp,
+      sessions: Array.from(this.resolvedSessions.values()),
+    }
   }
 
   getSysApi (): HyperClient {
@@ -169,6 +324,18 @@ export class NetEngineMill extends EventEmitter {
   }
 
   event_init_entry_accepted(data: BODY_INIT_ENTRY_ACCEPTED, opt: any) {
+    // D7: a segment was voted on this entry's behalf, so every session it holds is closed in
+    // history (or will be, through a follow-up), and sessions that joined meanwhile could not
+    // commit their JOIN. Disconnect them all; clients reconnect and JOIN again. One sync node's
+    // report is enough: a committed segment is a fact, not a vote.
+    const syntheticStamp = data.syntheticResolvedStamp ?? 0
+    if (syntheticStamp > this.fencedSyntheticStamp) {
+      this.fencedSyntheticStamp = syntheticStamp
+      // D8: this entry's next stamps stay above the synthetic one.
+      this.recentAdvanceStamp = Math.max(this.recentAdvanceStamp, syntheticStamp)
+      const closed = this.disconnectAllClientSessions()
+      console.warn(`entry ${this.router.getId()} was declared lost (synthetic segment ${syntheticStamp}, reported by ${data.syncNodeId}): disconnected ${closed} sessions`)
+    }
     this.initReceived.set(data.syncNodeId, data.lastSeenAdvanceId)
     if (!this.initReceivedDone && this.initReceived.size >= this.configQuorum) {
       this.initReceivedDone = true
@@ -238,12 +405,15 @@ export class NetEngineMill extends EventEmitter {
     actors.forEach((actor, i) => {
       actor.setEventId(body.segment + keyId(i + 1))
       actor.confirm({})
+      if (actor instanceof SessionEventActor) {
+        this.applyResolvedSessionEvent(actor)
+      }
     })
     this.deleteSegment(body.advanceStamp)
   }
 
   // @return promise
-  saveHistory (actor: ActorPush, realmName: string) {
+  saveHistory (actor: IActorPush, realmName: string) {
     let segment = this.getSegment()
     let advanceId = segment.addActorPush(actor)
 
@@ -273,6 +443,13 @@ export class NetEngineMill extends EventEmitter {
   dispatchLiveEvents (body: BODY_SEGMENT_COMMITTED) {
     for (const event of body.events) {
       if (!this.seenDispatchedEvents.addIfNew(event.eventId)) {
+        continue
+      }
+      // Session events are history-only records, never delivered to client subscribers.
+      if (isSessionEvent(event.opt)) {
+        if (event.opt.session === 'leave' && event.data && event.data.entryId === this.router.getId()) {
+          this.disconnectSession(event.realm, event.sid)
+        }
         continue
       }
       const realm = this.router.findRealm(event.realm)
@@ -307,6 +484,13 @@ export class NetEngineMill extends EventEmitter {
 
     this.localSegments.delete(body.advanceStamp)
     this.localSegments.set(newAdvanceStamp, failedSegment)
+
+    // Sync holds session bodies pending by stamp, so re-send them under the new one.
+    for (const actor of failedSegment.getAllActors()) {
+      if (actor instanceof SessionEventActor) {
+        this.publishSessionBody(actor, newAdvanceStamp)
+      }
+    }
 
     // Re-trigger consensus directly — storage has already received KEEP_ADVANCE_HISTORY
     // for this data, so we only need a new ADVANCE_SEGMENT_OVER to start a fresh vote.

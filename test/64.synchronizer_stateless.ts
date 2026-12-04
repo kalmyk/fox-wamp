@@ -298,4 +298,49 @@ describe('64.synchronizer_stateless', function () {
       expect(resolvedStack[0].segment).to.equal('ZZZ:z9')
     })
   })
+
+  // session-lifecycle-events 3.4: session sets are the one exception to "no heap accumulation"
+  describe('Session sets', () => {
+    const session = (topic: string, entryId: string, sid: string, advanceStamp: number) =>
+      api.publish(topic, { entryId, realm: 'app', sid, advanceStamp })
+    const resolve = (advanceOwner: string, advanceStamp: number) =>
+      api.publish(Event.ADVANCE_SEGMENT_RESOLVED, { advanceOwner, advanceStamp, segment: `s${advanceStamp}` })
+
+    it('are bounded by joined sessions, not by segment volume, and empty once all have left', async () => {
+      const tracker = stageOne.getSessionTracker()
+      const entries = ['e1', 'e2']
+      let stamp = 0
+      for (const entryId of entries) {
+        for (let i = 0; i < 5; i++) {
+          stamp++
+          await session(Event.SESSION_JOIN, entryId, `${entryId}-s${i}`, stamp)
+          await resolve(entryId, stamp)
+        }
+      }
+      // many more segments of ordinary traffic change nothing
+      for (let i = 0; i < 50; i++) {
+        stamp++
+        await resolve('e1', stamp)
+      }
+      expect(tracker.getSessionCount()).to.equal(10)
+      expect(tracker.getPendingCount()).to.equal(0)
+
+      for (const entryId of entries) {
+        for (let i = 0; i < 5; i++) {
+          stamp++
+          await session(Event.SESSION_LEAVE, entryId, `${entryId}-s${i}`, stamp)
+          await resolve(entryId, stamp)
+        }
+      }
+      expect(tracker.getSessionCount()).to.equal(0)
+      expect(tracker.getPendingCount()).to.equal(0)
+      expect((tracker as any).sessions.size).to.equal(0)
+      expect((tracker as any).pending.size).to.equal(0)
+      expect((tracker as any).snapshotLog.size).to.equal(0)
+      // the duplicate-resolution window stays bounded per entry
+      for (const recent of (tracker as any).recentResolved.values()) {
+        expect(recent.length).to.be.at.most(32)
+      }
+    })
+  })
 })

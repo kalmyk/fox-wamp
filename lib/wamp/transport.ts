@@ -52,6 +52,7 @@ export class WampServer extends (WebSocket.Server as any) {
     this.on('connection', (wsclient: any) => {
       const session = gate.getRouter().createSession();
       session.setGateProtocol('wamp.2.json');
+      session.setDisconnectHandler(() => wsclient.close(1000, 'session closed by the server'));
       let sender = new WampSocketWriter(wsclient, session, gate.getRouter());
 
       wsclient.on('close', () => {

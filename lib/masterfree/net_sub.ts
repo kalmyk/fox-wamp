@@ -1,7 +1,7 @@
 import { restoreUri } from '../topic_pattern'
 import { errorCodes, RealmError } from '../realm_error'
 import { HyperClient } from '../hyper/client'
-import { Event, HistoryEvent, HistoryFetchRequest, HistoryFetchProgress, TOTAL_SHARDS_COUNT } from './hyper.h'
+import { Event, HistoryEvent, HistoryFetchRequest, HistoryFetchProgress, TOTAL_SHARDS_COUNT, isSessionEvent } from './hyper.h'
 
 // Bounded FIFO de-dup window for live-tail dispatch (see openspec/changes/net-subscription D8).
 // A shard replicated across N storage nodes each independently commits and broadcasts the same
@@ -130,7 +130,7 @@ export class SharedSegmentBuffer {
       }
       for (; idx < this.events.length; idx++) {
         const event = this.events[idx]
-        if (restoreUri(event.uri) === wantUri) {
+        if (!isSessionEvent(event.opt) && restoreUri(event.uri) === wantUri) {
           cbRow({ qid: event.eventId, uri: event.uri, data: event.data })
         }
         cursor = event.eventId

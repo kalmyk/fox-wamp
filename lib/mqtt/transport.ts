@@ -24,6 +24,7 @@ export default function listenMqttServer(gate: MqttGate, options: net.ListenOpti
   const _server = net.createServer((socket) => {
     const session = router.createSession();
     session.setGateProtocol('mqtt.socket');
+    session.setDisconnectHandler(() => socket.destroy());
     const socketWriter = new MqttWebSocketWriter(socket, session, router);
 
     const parser = ParserBuild();
