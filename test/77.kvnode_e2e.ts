@@ -119,11 +119,20 @@ describe('77.kvnode_e2e', function (this: Mocha.Suite) {
       const storage = new EventStorageTask(storageSys, storageDbFactory, { shards: [0] }, 'NDB1')
       storageApi = storageSys.buildApi()
       storageClient = new HyperNetClient({ host: '127.0.0.1', port: entryPort })
+      // onopen's callback isn't awaited by connect() (it just resolves on the socket's
+      // 'connect' event), so without this, login()/listenEntry() below - which registers the
+      // per-shard history-fetch RPC on the entry (storage.ts announceToEntry) - can still be
+      // in flight when the test proceeds. A KV-node activation racing ahead of that
+      // registration sees ERROR_NO_SUCH_PROCEDURE and treats pre-existing history as absent.
+      let storageReady: () => void
+      const storageReadyPromise = new Promise<void>(resolve => { storageReady = resolve })
       storageClient.onopen(async () => {
         await storageClient.login({ realm: INTRA_REALM_NAME })
         await storage.listenEntry(storageClient, 'E1')
+        storageReady()
       })
       await storageClient.connect()
+      await storageReadyPromise
 
       // the KV-node under test
       node = await startKvNode({ nodeId: 'KV1', dbFile: ':memory:', config: makeConfig(entryPort, kvPort) })
