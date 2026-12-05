@@ -72,6 +72,7 @@ export class HyperNetClient extends RemoteHyperClient {
   private conf: HyperNetClientOptions;
   private _connectResolve: ((val: this) => void) | null = null;
   private closeCallbacks: Array<() => void> = [];
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(params: HyperNetClientOptions) {
     const socket = new net.Socket();
@@ -125,7 +126,8 @@ export class HyperNetClient extends RemoteHyperClient {
       if (this.maxReconnectAttempts < 0 || this.reconnectAttempts < this.maxReconnectAttempts) {
         this.reconnectAttempts++;
         console.log('Reconnecting...', this.conf);
-        setTimeout(() => {
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
           this.connect().catch(() => {});
         }, this.reconnectDelay);
       }
@@ -152,6 +154,11 @@ export class HyperNetClient extends RemoteHyperClient {
 
   close(): void {
     this.isClosing = true;
+    if (this.reconnectTimer) {
+      // a pending reconnect would call connect(), which clears isClosing
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.socket.end();
   }
 

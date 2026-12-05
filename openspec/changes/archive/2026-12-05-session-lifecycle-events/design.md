@@ -79,6 +79,10 @@ For a synthetic buffer, storage keys bodies by `(realm, sid)` and ignores duplic
 - every pre-partition session is in the union batch, or will be through D6's follow-up;
 - any session that joined during the partition could not commit its JOIN without quorum, so in history terms it doesn't exist.
 
+> Implementation (group 7, found by the end-to-end tests):
+> - Sync pipes E's `SESSION_JOIN`/`SESSION_LEAVE` before it publishes `INIT_ENTRY_ACCEPTED`. E fences on that INIT and emits LEAVEs for the sessions it drops; the snapshot that follows still lists them until those LEAVEs resolve, so a sync node that missed their bodies kept the sessions forever.
+> - StageTwo remembers the last 256 resolved `(owner, stamp)` keys and ignores later votes for them. A synthetic draft can reach a StageOne node more than once (join rule plus one-time reply), so the node reaches quorum and votes again; without the guard StageTwo started a second round and committed the segment twice (a UNIQUE failure on `msg_id`).
+
 Clients reconnect and JOIN again. Independently, E disconnects any local session for which it sees a committed `SESSION_LEAVE` in `SEGMENT_COMMITTED` (the general rule in the spec). This covers a LEAVE committed while E was connected, such as a race at the end of the grace period.
 - *Alternative:* E replays history for its own LEAVEs before serving. Rejected: the stamp signal is enough, and it needs no history fetch.
 - Conditional publishes need no separate hold-back. Before re-init, E has no quorum, so nothing it accepts can commit.
@@ -94,6 +98,7 @@ E's next real segment uses `max(recentAdvanceStamp + 1, Date.now())`, where `rec
 - **[Sync memory]** `sessions[E]` grows with connected clients. → Bounded by live sessions (the spec's invariant exception). Pending items are cleared on resolution.
 - **[A synthetic segment lands on a shard E never used]** → Harmless. Storage treats it like any segment, and consumers order globally by event id.
 - **[Ordering against E's in-flight events]** E's last real segment might resolve after the synthetic one if storage was slow. → A synthetic stamp is always greater than any stamp sync has drafted for E, so StageOne's late-vote guard rejects an older real segment once the synthetic one is drafted. Its events are lost, which is the same as an unacknowledged publish on a crash today.
+- **[E reconnects to sync before any storage node]** Fencing on INIT emits LEAVEs, which open a segment. If no storage node is attached to E yet, its `BEGIN_ADVANCE_SEGMENT` reaches nobody, so the segment is never trimmed and never resolves. This is the existing behavior of an entry that opens a segment without storage, not specific to this change. → The partition test heals the storage link first. A fix belongs with segment retry on storage attach (out of scope).
 - **[More wire traffic]** Every JOIN/LEAVE body is also sent to every sync node, and every resolution goes to sync. → Session events are rare compared to publishes. Resolutions are small.
 - **[Mixed versions]** Old sync nodes don't refuse votes, and old storage nodes don't accept synthetic buffers. → Upgrade sync and ndb before enabling detection. Entries can emit JOIN/LEAVE earlier, and old consumers ignore the reserved URIs.
 

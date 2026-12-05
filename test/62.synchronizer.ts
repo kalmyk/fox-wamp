@@ -112,6 +112,21 @@ describe('62.synchronizer', function () {
 
   })
 
+  // session-lifecycle-events 7.2: drafts of a synthetic segment can reach a StageOne node more
+  // than once, so it may reach quorum and vote again after the segment resolved.
+  it('stage-two ignores votes for a segment that already resolved', async () => {
+    const vote = (voter: string) => stageTwo.event_elect_segment({
+      advanceOwner: 'E1', advanceStamp: 7, shardTag: 0, voter, challenger: 'PREFIX1:a1'
+    })
+    vote('SYNC1')
+    vote('SYNC2')
+    vote('SYNC3')
+    vote('SYNC3')
+    vote('SYNC1')
+    await new Promise(resolve => setTimeout(resolve, 1))
+    expect(resolvedStack).to.deep.equal([{ advanceOwner: 'E1', advanceStamp: 7, segment: 'PREFIX1:a1' }])
+  })
+
   // session-lifecycle-events 3.2
   describe('session tracking', () => {
     const body = (sid: string, advanceStamp: number, realm = 'app') => ({ entryId: 'E1', realm, sid, advanceStamp })

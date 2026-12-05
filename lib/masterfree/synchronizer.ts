@@ -24,6 +24,9 @@ import { SyncSessionTracker } from './session_tracker'
 import { errorCodes } from '../realm_error'
 
 const STAGE_TWO_TIMEOUT_MS = 30000
+// How many resolved (advanceOwner, advanceStamp) keys StageTwo remembers, to ignore votes that
+// arrive after their segment resolved.
+const STAGE_TWO_RESOLVED_LIMIT = 256
 
 type AdvanceOwnerStateNode = {
   recentAdvanceStamp: number
@@ -235,15 +238,17 @@ export class StageOneTask {
     if (syntheticResolvedStamp !== undefined) {
       acceptBody.syntheticResolvedStamp = syntheticResolvedStamp
     }
-    await entry.publish(Event.INIT_ENTRY_ACCEPTED + '.' + entryId, acceptBody, { exclude_me: false })
-    this.lostEntryDetector.linkOpened(entryId)
-
+    // Pipe the session bodies before INIT: an entry that fences itself on INIT (D7) emits
+    // LEAVEs for the sessions it drops, and the snapshot that follows still lists them until
+    // those LEAVEs resolve, so their bodies must reach this node.
     // A client on this node's own realm (single-router tests) already delivers the entry's
     // session bodies to this.api; piping the realm into itself would loop.
     if ((entry as any).realm !== this.realm) {
       await entry.pipe(this.api, Event.SESSION_JOIN, { exclude_me: false })
       await entry.pipe(this.api, Event.SESSION_LEAVE, { exclude_me: false })
     }
+    await entry.publish(Event.INIT_ENTRY_ACCEPTED + '.' + entryId, acceptBody, { exclude_me: false })
+    this.lostEntryDetector.linkOpened(entryId)
   }
 
   // Replaces this node's session set for the entry with the entry's own snapshot (design D3).
@@ -383,9 +388,9 @@ export class StageOneTask {
     return this.makeId.reconcilePos(segment, offset)
   }
 
-  startActualizePrefixTimer() {
+  startActualizePrefixTimer(): ReturnType<typeof setInterval> {
     this.makeId.actualizePrefix()
-    setInterval(() => {
+    return setInterval(() => {
       this.makeId.actualizePrefix()
     }, 7000)
   }
@@ -407,6 +412,7 @@ export class StageTwoTask {
   private syncQuorum: number
   private api: HyperClient
   private votingEntries: Map<string, StageTwoVotingEntry> = new Map()
+  private resolvedKeys: Set<string> = new Set()
   private recentValue: string = ''
   private timeoutMs: number
 
@@ -430,6 +436,13 @@ export class StageTwoTask {
     const advanceOwner = body.advanceOwner
     const advanceStamp = body.advanceStamp
     const key = advanceOwner + ':' + advanceStamp
+
+    // A vote arriving after its segment resolved: StageOne voters that reach quorum later, or
+    // again (a synthetic draft may reach a node more than once), would otherwise start a new
+    // round and commit the segment a second time.
+    if (this.resolvedKeys.has(key)) {
+      return
+    }
 
     if (body.challenger < this.recentValue) {
       console.log('=> Event.ELECT_SEGMENT skipped as applied:', body.challenger, '<', this.recentValue)
@@ -466,6 +479,10 @@ export class StageTwoTask {
     if (entry.voters.size >= this.syncQuorum) {
       const maxChallenger = entry.maxChallenger
       this.votingEntries.delete(key)
+      this.resolvedKeys.add(key)
+      if (this.resolvedKeys.size > STAGE_TWO_RESOLVED_LIMIT) {
+        this.resolvedKeys.delete(this.resolvedKeys.values().next().value as string)
+      }
 
       // Advance recentValue for monotonic ordering
       if (maxChallenger > this.recentValue) {

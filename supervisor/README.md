@@ -50,7 +50,7 @@ Sync nodes keep the live sessions of each entry, rebuilt from the entry's `SESSI
 ```
 - The top-level value applies to every sync node; a `syncNodes.<id>.sessionLeaveGraceMs` overrides it for that node.
 - An entry that was declared lost disconnects all its client sessions when it reconnects to sync; clients reconnect and join again. A committed `SESSION_LEAVE` for a session that is still connected also disconnects it.
-- Known gap: with replicated shards (as in `config.json`, where each shard is on two `eventNodes`), the copies of the lost-entry segment can hold different sessions under the same event ids if proposers' records race the vote. Follow-up segments close any session that was missed. See `openspec/changes/session-lifecycle-events/design.md`, Risks.
+- Known gap: with replicated shards (as in `config.json`, where each shard is on two `eventNodes`), the copies of the lost-entry segment can hold different sessions under the same event ids if proposers' records race the vote. Follow-up segments close any session that was missed. See `openspec/changes/archive/2026-12-05-session-lifecycle-events/design.md`, Risks.
 
 # blueprint
 Yes, I know about snowflake-id
