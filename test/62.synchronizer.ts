@@ -108,6 +108,43 @@ describe('62.synchronizer', function () {
     expect(stageOne.getRecentValue()).equal('PREFIX1:a2')
   })
 
+  // A restarted sync node drafts from a fresh id generator: its first draft can be below the
+  // value this node last elected, which must not be elected again.
+  it('stage-one ignores a draft that is not above the last elected value', async () => {
+    stageOne.setRecentValue('PREFIX1:a5')
+    await api.publish(Event.PICK_CHALLENGER + '.SYNC1', { advanceOwner: 'entry1', advanceStamp: 1, shardTag: 'tag1', draftOwner: 'SYNC2', draftId: { dt: 'PREFIX1:', id: 2 } })
+    await api.publish(Event.PICK_CHALLENGER + '.SYNC1', { advanceOwner: 'entry1', advanceStamp: 1, shardTag: 'tag1', draftOwner: 'SYNC3', draftId: { dt: 'PREFIX1:', id: 7 } })
+    expect(electSegmentStack).deep.equal([], 'the stale draft is not a vote')
+
+    await api.publish(Event.GENERATE_DRAFT, { advanceOwner: 'entry1', advanceStamp: 1, shardTag: 'tag1' })
+    expect(electSegmentStack).deep.equal([
+      { advanceOwner: 'entry1', advanceStamp: 1, shardTag: 'tag1', voter: 'SYNC1', challenger: 'PREFIX1:a7' }
+    ])
+    expect(stageOne.getRecentValue()).equal('PREFIX1:a7')
+  })
+
+  it('stage-one keeps the latest draft of each voter', async () => {
+    const pick = (draftOwner: string, id: number) => api.publish(Event.PICK_CHALLENGER + '.SYNC1',
+      { advanceOwner: 'entry1', advanceStamp: 1, shardTag: 'tag1', draftOwner, draftId: { dt: 'PREFIX1:', id } })
+    await pick('SYNC2', 2)
+    await pick('SYNC2', 4)
+    expect(electSegmentStack).deep.equal([], 'one voter, however many drafts')
+    await pick('SYNC3', 6)
+    expect(electSegmentStack.map(e => e.challenger)).deep.equal(['PREFIX1:a4'])
+  })
+
+  it('stage-one does not elect a counted draft that the last elected value has since passed', async () => {
+    const pick = (draftOwner: string, id: number) => api.publish(Event.PICK_CHALLENGER + '.SYNC1',
+      { advanceOwner: 'entry1', advanceStamp: 1, shardTag: 'tag1', draftOwner, draftId: { dt: 'PREFIX1:', id } })
+    await pick('SYNC2', 2)
+    stageOne.setRecentValue('PREFIX1:a5') // another segment was elected meanwhile
+    await pick('SYNC3', 7)
+    expect(electSegmentStack).deep.equal([])
+    await pick('SYNC2', 8)
+    expect(electSegmentStack.map(e => e.challenger)).deep.equal(['PREFIX1:a7'])
+    expect(stageOne.getRecentValue()).equal('PREFIX1:a7')
+  })
+
   it('stage-two resolve', async () => {
 
   })
@@ -163,23 +200,47 @@ describe('62.synchronizer', function () {
       expect(tracker().getSessionCount()).to.equal(0)
     })
 
-    it('never adds a session whose segment never resolves, and drops its pending body', async () => {
+    it('never adds a session whose segment never resolves, and drops its pending body once abandoned', async () => {
       await join('lost', 10)
       await join('s2', 11)
       await resolve(11)
       expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's2' }])
+      expect(tracker().getPendingCount()).to.equal(1, 'stamp 10 may still resolve after 11')
+      // RECENT_RESOLVED_LIMIT (32) newer stamps resolved: stamp 10 is abandoned
+      for (let stamp = 12; stamp < 11 + 32; stamp++) {
+        await resolve(stamp)
+      }
       expect(tracker().getPendingCount()).to.equal(0)
+      expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's2' }])
     })
 
-    it('keeps pending bodies of newer stamps and of other owners', async () => {
+    it('keeps pending bodies of other stamps and of other owners', async () => {
       await join('s1', 10)
       await join('s2', 12)
       await api.publish(Event.SESSION_JOIN, { entryId: 'E2', realm: 'app', sid: 'x', advanceStamp: 5 })
       await resolve(11)
-      expect(tracker().getPendingCount('E1')).to.equal(1)
+      expect(tracker().getPendingCount('E1')).to.equal(2)
       expect(tracker().getPendingCount('E2')).to.equal(1)
       await resolve(12)
       expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's2' }])
+    })
+
+    it('applies segments of one entry that resolve out of order', async () => {
+      await join('s1', 10)
+      await join('s2', 11)
+      await resolve(11)
+      await resolve(10)
+      expect(tracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's1' }, { realm: 'app', sid: 's2' }])
+      expect(tracker().getPendingCount()).to.equal(0)
+    })
+
+    it('a LEAVE that resolves before its JOIN cancels the JOIN', async () => {
+      await join('s1', 10)
+      await leave('s1', 11)
+      await resolve(11)
+      await resolve(10)
+      expect(tracker().getSessionCount('E1')).to.equal(0)
+      expect(tracker().getPendingCount()).to.equal(0)
     })
 
     it('applies a body that arrives after its own resolution', async () => {

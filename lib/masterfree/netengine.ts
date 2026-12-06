@@ -4,7 +4,7 @@ import { REALM_CREATED, SESSION_JOIN as REALM_SESSION_JOIN, SESSION_LEAVE as REA
 import { Router } from '../router'
 import { HyperClient } from '../hyper/client'
 import { MemKeyValueStorage } from '../mono/memkv'
-import { AdvanceOffsetId, Event, INTRA_REALM_NAME, TOTAL_SHARDS_COUNT, BODY_BEGIN_ADVANCE_SEGMENT, BODY_KEEP_ADVANCE_HISTORY, BODY_TRIM_ADVANCE_SEGMENT, BODY_ADVANCE_SEGMENT_OVER, BODY_ADVANCE_SEGMENT_FAILED, BODY_ADVANCE_SEGMENT_RESOLVED, BODY_INIT_ENTRY_ACCEPTED, BODY_SEGMENT_COMMITTED, BODY_SESSION_EVENT, SESSION_JOIN_URI, SESSION_LEAVE_URI, SessionEventKind, SessionSnapshotResult, isSessionEvent } from './hyper.h'
+import { AdvanceOffsetId, Event, INTRA_REALM_NAME, TOTAL_SHARDS_COUNT, BODY_BEGIN_ADVANCE_SEGMENT, BODY_KEEP_ADVANCE_HISTORY, BODY_TRIM_ADVANCE_SEGMENT, BODY_ADVANCE_SEGMENT_OVER, BODY_ADVANCE_SEGMENT_FAILED, BODY_ADVANCE_SEGMENT_RESOLVED, BODY_INIT_ENTRY_ACCEPTED, BODY_SEGMENT_COMMITTED, BODY_SESSION_EVENT, BODY_STORAGE_NODE_CONNECTED, SessionSnapshotPendingItem, SESSION_JOIN_URI, SESSION_LEAVE_URI, SessionEventKind, SessionSnapshotResult, isSessionEvent } from './hyper.h'
 import { keyId } from './makeid'
 import { NetSubStatusFactory, SharedSegmentBuffer, SeenEventWindow } from './net_sub'
 import EventEmitter from 'events'
@@ -69,6 +69,10 @@ const sessionKey = (realm: string, sid: string) => realm + '\u0000' + sid
 export class HistorySegment {
 
   private content: Map<number,IActorPush> = new Map()
+  // Bodies already sent to storage, kept to re-send them to a storage node that attaches while
+  // the segment is still open (see NetEngineMill.resendOpenSegment), and under a new stamp when
+  // the segment is retried (NetEngineMill.event_advance_segment_failed).
+  private bodies: BODY_KEEP_ADVANCE_HISTORY[] = []
   private advanceStamp: number
   private offsetGenerator: number = 0
   private shardTag: number = 0
@@ -113,6 +117,20 @@ export class HistorySegment {
 
   getAllActors(): IActorPush[] {
     return Array.from(this.content.values())
+  }
+
+  addBody(body: BODY_KEEP_ADVANCE_HISTORY): void {
+    this.bodies.push(body)
+  }
+
+  getBodies(): BODY_KEEP_ADVANCE_HISTORY[] {
+    return this.bodies
+  }
+
+  // The segment is retried under a new stamp: its bodies are sent again under that stamp.
+  restamp(advanceStamp: number): void {
+    this.advanceStamp = advanceStamp
+    this.bodies = this.bodies.map(body => ({ ...body, advanceId: { segment: advanceStamp, offset: body.advanceId.offset } }))
   }
 }
 
@@ -199,6 +217,8 @@ export class NetEngineMill extends EventEmitter {
 
     this.sysApi.register(Event.SESSION_SNAPSHOT, async () => this.getSessionSnapshot())
 
+    this.sysApi.subscribe(Event.STORAGE_NODE_CONNECTED, (body: BODY_STORAGE_NODE_CONNECTED) => this.resendOpenSegment(body))
+
     this.router.on(REALM_CREATED, (realm: BaseRealm, realmName: string) => {
       this.trackRealmSessions(realm, realmName)
     })
@@ -279,15 +299,32 @@ export class NetEngineMill extends EventEmitter {
 
   // Every segment of this entry with a stamp up to resolvedStamp has resolved, so sync can drop
   // pending session bodies of those stamps and keep newer ones (design D3).
+  // The session events of unresolved segments go along, so a sync node that missed their bodies
+  // still applies them when their segment resolves. A JOIN whose LEAVE already resolved (out of
+  // order) is left out: it must not bring the session back on the sync node.
   getSessionSnapshot (): SessionSnapshotResult {
     let resolvedStamp = this.recentAdvanceStamp
-    for (const stamp of this.localSegments.keys()) {
-      resolvedStamp = Math.min(resolvedStamp, stamp - 1)
+    const pending: SessionSnapshotPendingItem[] = []
+    const segments = Array.from(this.localSegments.values())
+      .sort((a, b) => a.getAdvanceStamp() - b.getAdvanceStamp())
+    for (const segment of segments) {
+      const advanceStamp = segment.getAdvanceStamp()
+      resolvedStamp = Math.min(resolvedStamp, advanceStamp - 1)
+      for (const actor of segment.getAllActors()) {
+        if (!(actor instanceof SessionEventActor)) {
+          continue
+        }
+        if (actor.kind === 'join' && this.leftBeforeJoin.has(sessionKey(actor.realm, actor.sid))) {
+          continue
+        }
+        pending.push({ kind: actor.kind, realm: actor.realm, sid: actor.sid, advanceStamp })
+      }
     }
     return {
       entryId: this.router.getId(),
       resolvedStamp,
       sessions: Array.from(this.resolvedSessions.values()),
+      pending,
     }
   }
 
@@ -333,6 +370,7 @@ export class NetEngineMill extends EventEmitter {
       this.fencedSyntheticStamp = syntheticStamp
       // D8: this entry's next stamps stay above the synthetic one.
       this.recentAdvanceStamp = Math.max(this.recentAdvanceStamp, syntheticStamp)
+      this.discardDeadSegments(syntheticStamp)
       const closed = this.disconnectAllClientSessions()
       console.warn(`entry ${this.router.getId()} was declared lost (synthetic segment ${syntheticStamp}, reported by ${data.syncNodeId}): disconnected ${closed} sessions`)
     }
@@ -342,6 +380,68 @@ export class NetEngineMill extends EventEmitter {
       const maxReceivedId = this.computeMaxId(this.initReceived)
       this.recentAdvanceStamp = Math.max(this.recentAdvanceStamp, maxReceivedId)
       this.emit(INIT_ADVANCE_SEGMENTS_COMPLETED, this.recentAdvanceStamp)
+    }
+  }
+
+  // A segment of this entry whose stamp is not above the committed synthetic one can never
+  // resolve: the sync nodes that voted the synthetic segment no longer draft this entry's older
+  // stamps. That holds for the open segment and for trimmed ones still waiting for their vote.
+  // Their publishes are rejected, as sent by sessions history has already closed. Its LEAVEs are
+  // recorded again in a new segment, in case the synthetic segment missed one of them; its
+  // JOINs never committed, and those sessions are disconnected by the fencing.
+  //
+  // A trimmed segment may also have committed while its resolution could not reach this entry
+  // (the entry was cut off): its publishes are rejected all the same, with a reason that says
+  // the outcome is unknown, rather than waiting for a resolution that will not come.
+  private discardDeadSegments (syntheticStamp: number) {
+    for (const segment of Array.from(this.localSegments.values())) {
+      const stamp = segment.getAdvanceStamp()
+      if (stamp > syntheticStamp) {
+        continue
+      }
+      const open = segment === this.curSegment
+      console.warn(`entry ${this.router.getId()}: ${open ? 'open' : 'trimmed'} segment ${stamp} is behind synthetic segment ${syntheticStamp}, discarded`)
+      if (open) {
+        this.curSegment = null
+      }
+      this.localSegments.delete(stamp)
+      const reason = open
+        ? 'segment superseded by a synthetic leave segment'
+        : 'segment outcome unknown: the entry was declared lost before its resolution arrived'
+      for (const actor of segment.getAllActors()) {
+        if (actor instanceof SessionEventActor) {
+          if (actor.kind === 'leave') {
+            this.emitSessionEvent('leave', actor.realm, actor.sid)
+          }
+        } else {
+          actor.rejectCmd('wamp.error.canceled', reason)
+        }
+      }
+    }
+  }
+
+  // A storage node attached: the BEGIN and bodies of the open segment may have reached no
+  // storage node at all (opened while none was attached), and then nothing would ever trim it.
+  // Storage ignores a repeated body; the entry ignores a TRIM for a segment no longer open. A
+  // node that does not store the segment's shard gets nothing.
+  resendOpenSegment (connected?: BODY_STORAGE_NODE_CONNECTED) {
+    const segment = this.curSegment
+    if (!segment) {
+      return
+    }
+    if (connected && connected.shards && !connected.shards.includes(segment.getShardTag())) {
+      return
+    }
+    const begin: BODY_BEGIN_ADVANCE_SEGMENT = {
+      advanceStamp: segment.getAdvanceStamp(),
+      advanceOwner: this.router.getId(),
+      shardTag: segment.getShardTag()
+    }
+    this.sysApi.publish(Event.beginAdvanceSegmentTopic(begin.shardTag), begin)
+    for (const body of segment.getBodies()) {
+      for (const topic of segment.getDestinationTopics()) {
+        this.sysApi.publish(topic, body)
+      }
     }
   }
 
@@ -427,6 +527,7 @@ export class NetEngineMill extends EventEmitter {
       opt: actor.getOpt(),
       sid: actor.getSid()
     }
+    segment.addBody(event)
     const all = []
     for (let topic of segment.getDestinationTopics()) {
       all.push(this.sysApi.publish(topic, event))
@@ -484,6 +585,15 @@ export class NetEngineMill extends EventEmitter {
 
     this.localSegments.delete(body.advanceStamp)
     this.localSegments.set(newAdvanceStamp, failedSegment)
+    failedSegment.restamp(newAdvanceStamp)
+
+    // Storage buffers bodies by stamp, so it gets them again under the new one; the buffer of
+    // the failed stamp is never committed.
+    for (const historyBody of failedSegment.getBodies()) {
+      for (const topic of failedSegment.getDestinationTopics()) {
+        this.sysApi.publish(topic, historyBody)
+      }
+    }
 
     // Sync holds session bodies pending by stamp, so re-send them under the new one.
     for (const actor of failedSegment.getAllActors()) {
@@ -492,8 +602,8 @@ export class NetEngineMill extends EventEmitter {
       }
     }
 
-    // Re-trigger consensus directly — storage has already received KEEP_ADVANCE_HISTORY
-    // for this data, so we only need a new ADVANCE_SEGMENT_OVER to start a fresh vote.
+    // Re-trigger consensus directly: no BEGIN, as the segment is already trimmed; a new
+    // ADVANCE_SEGMENT_OVER starts a fresh vote.
     const overBody: BODY_ADVANCE_SEGMENT_OVER = {
       advanceStamp: newAdvanceStamp,
       advanceOwner: this.router.getId(),

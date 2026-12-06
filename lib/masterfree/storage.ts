@@ -14,6 +14,7 @@ export { SEGMENT_COMMITTED, CommittedSegmentRecord, CommittedSegmentEvent, Segme
 
 export class HistoryBuffer {
   private content: Array<BODY_KEEP_ADVANCE_HISTORY> = []
+  private offsets: Set<number> = new Set()
   private shard: number
 
   constructor (shard: number) {
@@ -24,8 +25,15 @@ export class HistoryBuffer {
     return this.shard
   }
 
-  addEvent (event: BODY_KEEP_ADVANCE_HISTORY) {
+  // The entry re-sends the bodies of its open segment when a storage node attaches, so a body
+  // may arrive twice: keep the first.
+  addEvent (event: BODY_KEEP_ADVANCE_HISTORY): boolean {
+    if (this.offsets.has(event.advanceId.offset)) {
+      return false
+    }
+    this.offsets.add(event.advanceId.offset)
     this.content.push(event)
+    return true
   }
 
   getContent (): Array<BODY_KEEP_ADVANCE_HISTORY> {
@@ -44,14 +52,15 @@ export class HistoryBuffer {
 export class SyntheticHistoryBuffer extends HistoryBuffer {
   private byKey: Map<string, BODY_KEEP_ADVANCE_HISTORY> = new Map()
 
-  addEvent (event: BODY_KEEP_ADVANCE_HISTORY) {
+  addEvent (event: BODY_KEEP_ADVANCE_HISTORY): boolean {
     const key = event.realm + '\u0000' + event.sid
     if (this.byKey.has(key)) {
-      return
+      return false
     }
     // Replicas of the shard may receive the batch from different proposers: store what they
     // all agree on, without the proposer id.
     this.byKey.set(key, { ...event, opt: { session: event.opt.session, synthetic: true } })
+    return true
   }
 
   getContent (): Array<BODY_KEEP_ADVANCE_HISTORY> {
@@ -200,7 +209,7 @@ export class EventStorageTask {
   // separate local realm). So on top of the STORAGE_NODE_CONNECTED pipe set up in
   // listenEntry, we also publish the announcement and register the per-shard RPC directly.
   async announceToEntry (client: HyperClient) {
-    const announcement: BODY_STORAGE_NODE_CONNECTED = { nodeId: this.nodeId }
+    const announcement: BODY_STORAGE_NODE_CONNECTED = { nodeId: this.nodeId, shards: this.shards }
     await this.api.publish(Event.STORAGE_NODE_CONNECTED, announcement, { exclude_me: false })
 
     for (const shard of this.shards) {
@@ -238,9 +247,15 @@ export class EventStorageTask {
     if (isSyntheticEvent(event.opt)) {
       return this.event_keep_synthetic_history(event)
     }
-    let buffer = this.getHystoryBuffer(event.advanceOwner + ':' + event.advanceId.segment, event.shard)
-    buffer.addEvent(event)
-    if (buffer.count() !== event.advanceId.offset) {
+    const key = event.advanceOwner + ':' + event.advanceId.segment
+    if (this.committedSynthetic.has(key) || this.bufferToWrite.get(key) instanceof SyntheticHistoryBuffer) {
+      // The entry opened a segment at the stamp sync voted on its behalf: the entry discards
+      // that segment when it learns of the synthetic one, so its bodies are not kept.
+      console.warn('entry body for synthetic segment dropped:', key)
+      return
+    }
+    let buffer = this.getHystoryBuffer(key, event.shard)
+    if (buffer.addEvent(event) && buffer.count() !== event.advanceId.offset) {
       console.error('serment position is not equal', buffer.count(), event.advanceId.offset)
     }
     await this.ensureRealm(event.realm)

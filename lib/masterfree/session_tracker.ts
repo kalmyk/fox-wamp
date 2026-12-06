@@ -12,13 +12,25 @@ const RECENT_RESOLVED_LIMIT = 32
 
 type AppliedSessionEvent = PendingSessionEvent & { advanceStamp: number }
 
+// The events of one segment: the snapshot's list, then the bodies it lacks.
+function mergeSegmentEvents (listed: PendingSessionEvent[], received: PendingSessionEvent[] = []): PendingSessionEvent[] {
+  const key = (e: PendingSessionEvent) => e.kind + '\u0000' + e.realm + '\u0000' + e.sid
+  const known = new Set(listed.map(key))
+  return listed.concat(received.filter(e => !known.has(key(e))))
+}
+
 // Live-session sets a sync node keeps per entry (session-lifecycle-events D2/D3).
 //
 // Session bodies arrive from the entry before their segment is voted, so they wait as pending
-// under (owner, advanceStamp) until that segment resolves. A body whose segment never resolves
-// never reaches the set: it is dropped once a newer stamp of the same owner resolves, because
-// StageOne stops voting an owner's older stamps once a newer one is drafted. The entry re-sends
-// the bodies of a segment it retries under its new stamp.
+// under (owner, advanceStamp) until that segment resolves. Segments of one entry may resolve out
+// of order (each storage node resolves on its own and its resolutions reach sync on their own
+// link), so a resolution leaves the pending bodies of older stamps in place. A body whose
+// segment never resolves never reaches the set: it is dropped once RECENT_RESOLVED_LIMIT newer
+// stamps of the owner have resolved, or once a snapshot covers its stamp. The entry re-sends the
+// bodies of a segment it retries under its new stamp.
+//
+// A LEAVE that resolves before the older segment holding the session's JOIN cancels that pending
+// JOIN, so the late JOIN does not bring back a closed session.
 //
 // While a snapshot request to an entry is in flight, the events applied for that entry are also
 // recorded, so a resolution that lands between the entry building the snapshot and sync
@@ -31,9 +43,7 @@ export class SyncSessionTracker {
 
   onSessionEvent (kind: SessionEventKind, body: BODY_SESSION_EVENT): void {
     if (this.recentResolved.get(body.entryId)?.includes(body.advanceStamp)) {
-      const event = { kind, realm: body.realm, sid: body.sid }
-      this.apply(body.entryId, event)
-      this.snapshotLog.get(body.entryId)?.push({ ...event, advanceStamp: body.advanceStamp })
+      this.applyResolved(body.entryId, body.advanceStamp, { kind, realm: body.realm, sid: body.sid })
       return
     }
     let byStamp = this.pending.get(body.entryId)
@@ -67,20 +77,48 @@ export class SyncSessionTracker {
     if (!byStamp) {
       return
     }
-    for (const [stamp, events] of byStamp) {
-      if (stamp > advanceStamp) {
-        continue
-      }
-      byStamp.delete(stamp)
-      if (stamp === advanceStamp) {
-        for (const event of events) {
-          this.apply(advanceOwner, event)
-          this.snapshotLog.get(advanceOwner)?.push({ ...event, advanceStamp })
+    const events = byStamp.get(advanceStamp)
+    byStamp.delete(advanceStamp)
+    for (const event of events ?? []) {
+      this.applyResolved(advanceOwner, advanceStamp, event)
+    }
+    // Abandoned: older than every stamp in a full window of recent resolutions.
+    if (recent.length === RECENT_RESOLVED_LIMIT) {
+      const oldest = Math.min(...recent)
+      for (const stamp of byStamp.keys()) {
+        if (stamp < oldest) {
+          byStamp.delete(stamp)
         }
       }
     }
     if (byStamp.size === 0) {
       this.pending.delete(advanceOwner)
+    }
+  }
+
+  private applyResolved (entryId: string, advanceStamp: number, event: PendingSessionEvent): void {
+    if (event.kind === 'leave') {
+      this.cancelOlderPendingJoin(entryId, advanceStamp, event)
+    }
+    this.apply(entryId, event)
+    this.snapshotLog.get(entryId)?.push({ ...event, advanceStamp })
+  }
+
+  private cancelOlderPendingJoin (entryId: string, advanceStamp: number, leave: PendingSessionEvent): void {
+    const byStamp = this.pending.get(entryId)
+    if (!byStamp) {
+      return
+    }
+    for (const [stamp, events] of byStamp) {
+      if (stamp >= advanceStamp) {
+        continue
+      }
+      const rest = events.filter(e => !(e.kind === 'join' && e.realm === leave.realm && e.sid === leave.sid))
+      if (rest.length === 0) {
+        byStamp.delete(stamp)
+      } else if (rest.length !== events.length) {
+        byStamp.set(stamp, rest)
+      }
     }
   }
 
@@ -91,34 +129,76 @@ export class SyncSessionTracker {
 
   // The entry is the source of truth while it is alive: its snapshot replaces the set. Pending
   // bodies of stamps the snapshot covers are dropped; newer ones are kept.
+  //
+  // The snapshot also lists the session events of the entry's unresolved segments (absent from
+  // older entries). A listed segment that has already resolved here (its resolution reached
+  // this node before the entry's) is applied on top of the snapshot; the others are merged into
+  // the pending bodies of their stamp. Events applied since beginSnapshot are replayed too.
+  // A body the entry sent after building the snapshot may still arrive before it, so the
+  // snapshot's list of a segment comes first and bodies it lacks follow; within one segment a
+  // session has at most one JOIN and one LEAVE, so an event is known by (kind, realm, sid).
+  // Everything replayed is applied in stamp order.
   applySnapshot (snapshot: SessionSnapshotResult): void {
     const entryId = snapshot.entryId
-    const realms: Map<string, Set<string>> = new Map()
-    this.sessions.set(entryId, realms)
-    for (const item of snapshot.sessions) {
-      this.apply(entryId, { kind: 'join', realm: item.realm, sid: item.sid })
+    const recent = this.recentResolved.get(entryId) ?? []
+
+    const listed: Map<number, PendingSessionEvent[]> = new Map()
+    for (const item of snapshot.pending ?? []) {
+      let events = listed.get(item.advanceStamp)
+      if (!events) {
+        events = []
+        listed.set(item.advanceStamp, events)
+      }
+      events.push({ kind: item.kind, realm: item.realm, sid: item.sid })
     }
 
+    const replay: Map<number, PendingSessionEvent[]> = new Map()
     for (const event of this.snapshotLog.get(entryId) ?? []) {
       if (event.advanceStamp > snapshot.resolvedStamp) {
-        this.apply(entryId, event)
+        const events = replay.get(event.advanceStamp) ?? []
+        events.push({ kind: event.kind, realm: event.realm, sid: event.sid })
+        replay.set(event.advanceStamp, events)
       }
     }
     this.snapshotLog.delete(entryId)
-    if (realms.size === 0) {
-      this.sessions.delete(entryId)
+
+    let byStamp = this.pending.get(entryId)
+    if (!byStamp) {
+      byStamp = new Map()
+      this.pending.set(entryId, byStamp)
+    }
+    for (const stamp of byStamp.keys()) {
+      if (stamp <= snapshot.resolvedStamp) {
+        byStamp.delete(stamp)
+      }
+    }
+    for (const [stamp, events] of listed) {
+      if (stamp <= snapshot.resolvedStamp) {
+        continue
+      }
+      if (recent.includes(stamp)) {
+        byStamp.delete(stamp)
+        replay.set(stamp, mergeSegmentEvents(events, replay.get(stamp)))
+      } else {
+        byStamp.set(stamp, mergeSegmentEvents(events, byStamp.get(stamp)))
+      }
     }
 
-    const byStamp = this.pending.get(entryId)
-    if (byStamp) {
-      for (const stamp of byStamp.keys()) {
-        if (stamp <= snapshot.resolvedStamp) {
-          byStamp.delete(stamp)
-        }
+    this.sessions.set(entryId, new Map())
+    for (const item of snapshot.sessions) {
+      this.apply(entryId, { kind: 'join', realm: item.realm, sid: item.sid })
+    }
+    for (const stamp of Array.from(replay.keys()).sort((x, y) => x - y)) {
+      for (const event of replay.get(stamp)!) {
+        this.applyResolved(entryId, stamp, event)
       }
-      if (byStamp.size === 0) {
-        this.pending.delete(entryId)
-      }
+    }
+
+    if (byStamp.size === 0) {
+      this.pending.delete(entryId)
+    }
+    if (this.sessions.get(entryId)?.size === 0) {
+      this.sessions.delete(entryId)
     }
   }
 

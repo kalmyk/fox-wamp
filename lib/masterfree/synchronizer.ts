@@ -40,7 +40,11 @@ export type StageOneOptions = {
   // 0 or absent: lost-entry detection off (session-lifecycle-events, migration step 2).
   sessionLeaveGraceMs?: number
   timers?: DetectorTimers
+  // How long a session snapshot request to an entry may take before it counts as failed.
+  snapshotTimeoutMs?: number
 }
+
+const SNAPSHOT_TIMEOUT_MS = 10000
 
 // A segment this node proposed or joined on behalf of a lost entry.
 type SyntheticProposal = {
@@ -55,9 +59,9 @@ export function syntheticShardTag(entryId: string): number {
   return crc32(entryId) % TOTAL_SHARDS_COUNT
 }
 
+// The latest draft of each voter: a voter's newer draft replaces its older one.
 type StageOneVotingEntry = {
-  minDraftId: string
-  voters: Set<string>
+  drafts: Map<string, string>
 }
 
 type StageTwoVotingEntry = {
@@ -80,6 +84,7 @@ export class StageOneTask {
   private lostEntryDetector: LostEntryDetector
   private syntheticProposals: Map<string, SyntheticProposal> = new Map()
   private syntheticResolved: Map<string, number> = new Map()
+  private snapshotTimeoutMs: number
 
   constructor(sysRealm: BaseRealm, myId: string, syncQuorum: number, syncNodeIds: string[], options: StageOneOptions = {}) {
     this.realm = sysRealm
@@ -87,6 +92,7 @@ export class StageOneTask {
     this.myId = myId
     this.syncNodeIds = syncNodeIds.filter((nodeId) => nodeId !== myId)
     this.makeId = new ProduceId((date: any) => keyDate(date))
+    this.snapshotTimeoutMs = options.snapshotTimeoutMs ?? SNAPSHOT_TIMEOUT_MS
     this.lostEntryDetector = new LostEntryDetector(
       options.sessionLeaveGraceMs ?? 0,
       (entryId) => this.onEntryLost(entryId),
@@ -139,10 +145,16 @@ export class StageOneTask {
   private onEntryLost(entryId: string) {
     const proposal = this.syntheticProposals.get(entryId)
     if (proposal && !proposal.committed) {
-      // Same stamp and draft, so peers that lost the entry since can still join it (D5).
+      // Same stamp, so peers that lost the entry since can still join it (D5). The draft id is
+      // fresh: the first one may be stale (this node restarted and drafted before any peer draft
+      // moved its id generator on), and peers do not count a draft that is not above the value
+      // they last elected. Voters keep their latest draft, so a peer that counted the old one
+      // just replaces it.
+      proposal.draft = { ...proposal.draft, draftId: this.makeId.generateIdRec() }
       console.warn(`StageOneTask: synthetic leave segment ${entryId}:${proposal.draft.advanceStamp} not committed yet, re-sending`)
       this.publishSyntheticLeaves(entryId, proposal.draft.advanceStamp, proposal.draft.shardTag)
       this.broadcastDraft(proposal.draft)
+      this.event_pick_challenger(proposal.draft)
     } else if (this.sessionTracker.getSessionCount(entryId) > 0) {
       console.warn(`StageOneTask: entry ${entryId} lost, proposing LEAVE for ${this.sessionTracker.getSessionCount(entryId)} sessions`)
       this.proposeSynthetic(entryId)
@@ -243,9 +255,14 @@ export class StageOneTask {
     // those LEAVEs resolve, so their bodies must reach this node.
     // A client on this node's own realm (single-router tests) already delivers the entry's
     // session bodies to this.api; piping the realm into itself would loop.
+    // Resolutions come from every storage node, and from the entry too, which receives them for
+    // its own segments: one that a storage node sent while its link to this node was down still
+    // arrives, and on the entry link always after the session bodies of its segment. The tracker
+    // applies a resolution once.
     if ((entry as any).realm !== this.realm) {
       await entry.pipe(this.api, Event.SESSION_JOIN, { exclude_me: false })
       await entry.pipe(this.api, Event.SESSION_LEAVE, { exclude_me: false })
+      await entry.pipe(this.api, Event.ADVANCE_SEGMENT_RESOLVED, { exclude_me: false })
     }
     await entry.publish(Event.INIT_ENTRY_ACCEPTED + '.' + entryId, acceptBody, { exclude_me: false })
     this.lostEntryDetector.linkOpened(entryId)
@@ -253,10 +270,22 @@ export class StageOneTask {
 
   // Replaces this node's session set for the entry with the entry's own snapshot (design D3).
   // Call on every connect, after listenEntry, so bodies racing the snapshot are already piped.
+  // Returns whether the link is confirmed; the caller retries while the link stays open.
   async refreshSessions(entry: HyperClient, entryId: string): Promise<boolean> {
     this.sessionTracker.beginSnapshot(entryId)
     try {
-      const snapshot: SessionSnapshotResult = await entry.callrpc(Event.SESSION_SNAPSHOT, {})
+      // A link that stays open but no longer answers would hold the request, and its retry,
+      // forever.
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(Error(`no answer in ${this.snapshotTimeoutMs} ms`)), this.snapshotTimeoutMs)
+      })
+      let snapshot: SessionSnapshotResult
+      try {
+        snapshot = await Promise.race([entry.callrpc(Event.SESSION_SNAPSHOT, {}), timeout])
+      } finally {
+        clearTimeout(timer)
+      }
       if (snapshot.entryId !== entryId) {
         throw Error(`snapshot of ${snapshot.entryId} received on the link to ${entryId}`)
       }
@@ -267,7 +296,10 @@ export class StageOneTask {
     } catch (err: any) {
       this.sessionTracker.abortSnapshot(entryId)
       if (err && err.code === errorCodes.ERROR_NO_SUCH_PROCEDURE) {
+        // An entry of an older version: it answers, so it is seen, but has no sessions to report.
         console.warn(`StageOneTask: entry ${entryId} does not serve ${Event.SESSION_SNAPSHOT}, keeping the session set`)
+        this.lostEntryDetector.linkConfirmed(entryId)
+        return true
       } else {
         console.error(`StageOneTask: session snapshot of ${entryId} failed:`, err)
       }
@@ -357,19 +389,25 @@ export class StageOneTask {
       return
     }
 
+    // A draft not above the last elected value comes from a node whose id generator lags, such
+    // as one that just restarted (reconcilePos above has moved it on). Electing it would put a
+    // segment id below one already elected, so it is not counted; the other drafts still are.
+    if (this.recentValue !== '' && draftId <= this.recentValue) {
+      console.warn(`StageOneTask: draft ${draftId} of ${draftOwner} for ${advanceId} is not above the last elected ${this.recentValue}, ignored`)
+      return
+    }
+
     let entry = this.votingEntries.get(advanceId)
     if (!entry) {
-      entry = { minDraftId: draftId, voters: new Set() }
+      entry = { drafts: new Map() }
       this.votingEntries.set(advanceId, entry)
     }
+    entry.drafts.set(draftOwner, draftId)
 
-    if (draftId < entry.minDraftId) {
-      entry.minDraftId = draftId
-    }
-    entry.voters.add(draftOwner)
-
-    if (entry.voters.size >= this.syncQuorum) {
-      const minDraftId = entry.minDraftId
+    // The last elected value may have moved past drafts counted earlier.
+    const eligible = Array.from(entry.drafts.values()).filter(id => this.recentValue === '' || id > this.recentValue)
+    if (eligible.length >= this.syncQuorum) {
+      const minDraftId = eligible.reduce((a, b) => a < b ? a : b)
       this.votingEntries.delete(advanceId)
       this.setRecentValue(minDraftId)
 

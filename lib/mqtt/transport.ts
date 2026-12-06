@@ -19,7 +19,7 @@ export class MqttWebSocketWriter {
   };
 }
 
-export default function listenMqttServer(gate: MqttGate, options: net.ListenOptions): void {
+export default function listenMqttServer(gate: MqttGate, options: net.ListenOptions): net.Server {
   const router = gate.getRouter();
   const _server = net.createServer((socket) => {
     const session = router.createSession();
@@ -51,4 +51,5 @@ export default function listenMqttServer(gate: MqttGate, options: net.ListenOpti
     });
   });
   _server.listen(options);
+  return _server;
 }

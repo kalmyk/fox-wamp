@@ -11,7 +11,7 @@ import { BaseRealm } from '../lib/realm'
 import { HyperClient } from '../lib/hyper/client'
 import { DbFactory } from '../lib/sqlite/dbfactory'
 import { EventStorageTask } from '../lib/masterfree/storage'
-import { NetEngine, NetEngineMill } from '../lib/masterfree/netengine'
+import { NetEngine, NetEngineMill, SessionEventActor } from '../lib/masterfree/netengine'
 import { StageOneTask, StageTwoTask, syntheticShardTag } from '../lib/masterfree/synchronizer'
 import { LostEntryDetector } from '../lib/masterfree/lost_entry'
 import { joinClient } from './helpers/client_session'
@@ -221,14 +221,16 @@ describe('78.session_lifecycle', function () {
       expect(tracker.getSessions('E1')).to.deep.equal([{ realm: 'app', sid: s1 }])
     })
 
-    it('an entry without SESSION_SNAPSHOT keeps the current set', async () => {
+    it('an entry without SESSION_SNAPSHOT keeps the current set, and its link counts as confirmed', async () => {
       const oldEntry = await new Router().getRealm('sys')
       const tracker = stageOne.getSessionTracker()
       tracker.onSessionEvent('join', { entryId: 'E1', realm: 'app', sid: 's1', advanceStamp: 1 })
       tracker.onSegmentResolved('E1', 1)
 
-      expect(await stageOne.refreshSessions(oldEntry.buildApi(), 'E1')).to.equal(false)
+      stageOne.getLostEntryDetector().linkOpened('E1')
+      expect(await stageOne.refreshSessions(oldEntry.buildApi(), 'E1')).to.equal(true)
       expect(tracker.getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 's1' }])
+      expect(stageOne.getLostEntryDetector().refusesSynthetic('E1')).to.equal(true)
     })
 
     it('a resolution landing while the snapshot is in flight is replayed on top of it', () => {
@@ -243,6 +245,74 @@ describe('78.session_lifecycle', function () {
       // once applied, the log stops: later events are not replayed by an older snapshot
       tracker.applySnapshot({ entryId: 'E1', resolvedStamp: 5, sessions: [] })
       expect(tracker.getSessions('E1')).to.deep.equal([])
+    })
+
+    it('a JOIN sent while the link was down, resolving after the snapshot, comes from the snapshot', async () => {
+      const s1 = joinClient(appRealm).session().getSid() // body never reaches this sync node
+      await settle()
+      await stageOne.listenEntry(entryClient, 'E1')
+      expect(await stageOne.refreshSessions(entryClient, 'E1')).to.equal(true)
+      expect(stageOne.getSessionTracker().getPendingCount('E1')).to.equal(1)
+
+      await resolveOpenSegment('seg1')
+      expect(stageOne.getSessionTracker().getSessions('E1')).to.deep.equal([{ realm: 'app', sid: s1 }])
+    })
+
+    it('listed events of a segment that already resolved here are applied on top of the snapshot, in stamp order', () => {
+      const tracker = new SyncSessionTracker()
+      // resolutions of 10 and 11 reached sync before the entry; their bodies never did
+      tracker.onSegmentResolved('E1', 10)
+      tracker.onSegmentResolved('E1', 11)
+      tracker.onSessionEvent('leave', { entryId: 'E1', realm: 'app', sid: 'a', advanceStamp: 11 }) // a late body
+      tracker.beginSnapshot('E1')
+      tracker.applySnapshot({
+        entryId: 'E1', resolvedStamp: 9, sessions: [],
+        pending: [
+          { kind: 'join', realm: 'app', sid: 'b', advanceStamp: 12 },
+          { kind: 'join', realm: 'app', sid: 'a', advanceStamp: 10 },
+          { kind: 'join', realm: 'app', sid: 'c', advanceStamp: 10 },
+          { kind: 'leave', realm: 'app', sid: 'a', advanceStamp: 11 },
+        ],
+      })
+      expect(tracker.getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 'c' }])
+      expect(tracker.getPendingCount('E1')).to.equal(1)
+      tracker.onSegmentResolved('E1', 12)
+      expect(tracker.getSessions('E1')).to.deep.equal([{ realm: 'app', sid: 'b' }, { realm: 'app', sid: 'c' }])
+    })
+
+    it('a listed segment replaces the pending bodies of its stamp, so a body is not counted twice', () => {
+      const tracker = new SyncSessionTracker()
+      tracker.onSessionEvent('join', { entryId: 'E1', realm: 'app', sid: 'a', advanceStamp: 10 })
+      tracker.beginSnapshot('E1')
+      tracker.applySnapshot({
+        entryId: 'E1', resolvedStamp: 9, sessions: [],
+        pending: [{ kind: 'join', realm: 'app', sid: 'a', advanceStamp: 10 }, { kind: 'leave', realm: 'app', sid: 'a', advanceStamp: 10 }],
+      })
+      expect(tracker.getPendingCount('E1')).to.equal(2)
+      tracker.onSegmentResolved('E1', 10)
+      expect(tracker.getSessionCount('E1')).to.equal(0)
+    })
+
+    it('a body the entry sent after building the snapshot but that arrived first is kept', () => {
+      const tracker = new SyncSessionTracker()
+      tracker.beginSnapshot('E1')
+      // the entry fenced itself after building the snapshot: the LEAVE body overtook the reply
+      tracker.onSessionEvent('leave', { entryId: 'E1', realm: 'app', sid: 'c', advanceStamp: 10 })
+      tracker.applySnapshot({
+        entryId: 'E1', resolvedStamp: 9, sessions: [],
+        pending: [{ kind: 'join', realm: 'app', sid: 'c', advanceStamp: 10 }],
+      })
+      tracker.onSegmentResolved('E1', 10)
+      expect(tracker.getSessionCount('E1')).to.equal(0)
+    })
+
+    it('a snapshot request that gets no answer fails after the timeout', async () => {
+      const silent = await new Router().getRealm('sys')
+      await silent.buildApi().register(Event.SESSION_SNAPSHOT, () => new Promise(() => {}))
+      const node = new StageOneTask(syncSys, 'SYNC2', 2, ['SYNC1', 'SYNC2'], { snapshotTimeoutMs: 20 })
+      node.getLostEntryDetector().linkOpened('E1')
+      expect(await node.refreshSessions(silent.buildApi(), 'E1')).to.equal(false)
+      expect(node.getLostEntryDetector().refusesSynthetic('E1')).to.equal(false, 'the link is not confirmed')
     })
 
     it('drops pending bodies of stamps the snapshot covers and keeps newer ones', () => {
@@ -329,6 +399,13 @@ describe('78.session_lifecycle', function () {
       expect(detector.refusesSynthetic('E1')).to.equal(false)
       detector.linkOpened('E1')
       expect(detector.refusesSynthetic('E1')).to.equal(false, 'timer still running')
+      // the grace period ends while the snapshot is still pending or failed: the link is open
+      // but sync does not know the entry's sessions, so it still does not count as seeing it
+      timers.fireAll()
+      expect(detector.isLost('E1')).to.equal(false)
+      expect(detector.refusesSynthetic('E1')).to.equal(false, 'open but never confirmed')
+      detector.linkConfirmed('E1')
+      expect(detector.refusesSynthetic('E1')).to.equal(true)
     })
 
     it('grace 0 turns detection off', () => {
@@ -460,6 +537,25 @@ describe('78.session_lifecycle', function () {
       expect(await committedSids()).to.deep.equal(['S1'])
     })
 
+    it('5.3 a restarted proposer whose first draft is stale reaches quorum when it retries with a fresh draft id', async () => {
+      // SYNC2 and SYNC3 elected up to PREFIX1:a9 before SYNC1 restarted with a fresh id generator
+      for (const id of ['SYNC2', 'SYNC3']) {
+        nodes[id].stage.reconcilePos('PREFIX1:', 9)
+        nodes[id].stage.setRecentValue('PREFIX1:a9')
+      }
+      SYNC_IDS.forEach(id => seedSessions(id, ['S1']))
+      await loseEntry('SYNC1')
+      expect(nodes.SYNC1.stage.getSyntheticProposal('E1')!.draft.draftId.id).to.equal(1)
+      await loseEntry('SYNC2')
+      expect(resolved).to.deep.equal([], "SYNC1's stale draft is no vote on SYNC2")
+
+      nodes.SYNC1.timers.fireAll() // the retry
+      await settle()
+      expect(nodes.SYNC1.stage.getSyntheticProposal('E1')!.draft.draftId.id).to.be.greaterThan(10)
+      expect(resolved.map(r => r.advanceStamp)).to.deep.equal([101])
+      expect(await committedSids()).to.deep.equal(['S1'])
+    })
+
     it('5.4 sessions missing from the committed union are closed by a follow-up segment', async () => {
       seedSessions('SYNC1', ['S1', 'S2'])
       seedSessions('SYNC2', ['S2', 'S3'])
@@ -532,9 +628,73 @@ describe('78.session_lifecycle', function () {
       expect(clientSids()).to.deep.equal([])
       expect(appRealm.getSession(internal.session().getSid())).to.not.equal(undefined)
 
-      ;(mill as any).curSegment = null
       joinClient(appRealm) // a new session opens a new segment
       expect(mill.getRecentAdvanceSegment()).to.be.greaterThan(synthetic)
+    })
+
+    it('6.1 an open segment behind the synthetic stamp is discarded: its publishes are rejected, its LEAVEs recorded again above the stamp', async () => {
+      const c1 = joinClient(appRealm)
+      mill.emitSessionEvent('leave', 'app', 'gone') // a normal leave while partitioned
+      const published = c1.publish('app.topic', { n: 1 }, { acknowledge: true })
+        .then(() => 'confirmed', () => 'rejected')
+      const dead = mill.getSegment()
+      expect(dead.size()).to.equal(3)
+
+      const synthetic = Date.now() + 60000
+      accept('SYNC1', synthetic, synthetic)
+      await settle()
+      expect(await published).to.equal('rejected')
+      expect(mill.findSegment(dead.getAdvanceStamp())).to.equal(undefined)
+
+      const next = mill.getSegment()
+      expect(next.getAdvanceStamp()).to.be.greaterThan(synthetic)
+      const leaves = next.getAllActors().map(actor => (actor as SessionEventActor))
+        .map(actor => actor.kind + ':' + actor.sid)
+      expect(leaves).to.have.members(['leave:gone', 'leave:' + c1.session().getSid()])
+    })
+
+    it('6.1 a trimmed segment behind the synthetic stamp is discarded too, so its publishes do not hang', async () => {
+      const c1 = joinClient(appRealm)
+      const outcome = (p: Promise<any>) => p.then(() => 'confirmed', () => 'rejected')
+      const first = outcome(c1.publish('app.topic', { n: 1 }, { acknowledge: true }))
+      const trimmed = mill.getSegment()
+      mill.event_trim_advance_segment({ advanceOwner: 'E1', advanceStamp: trimmed.getAdvanceStamp() })
+      const second = outcome(c1.publish('app.topic', { n: 2 }, { acknowledge: true }))
+      const open = mill.getSegment()
+      expect(open).to.not.equal(trimmed)
+
+      const synthetic = Date.now() + 60000
+      accept('SYNC1', synthetic, synthetic)
+      await settle()
+      expect(await first).to.equal('rejected')
+      expect(await second).to.equal('rejected')
+      expect(mill.findSegment(trimmed.getAdvanceStamp())).to.equal(undefined)
+      expect(mill.findSegment(open.getAdvanceStamp())).to.equal(undefined)
+      expect(mill.getSessionSnapshot().resolvedStamp).to.be.at.least(synthetic, 'no dead segment holds the snapshot back')
+    })
+
+    it('a storage node that attaches gets the open segment only if it stores its shard', async () => {
+      joinClient(appRealm)
+      const open = mill.getSegment()
+      const begins: number[] = []
+      await entryRouter.findRealm('sys')!.buildApi().subscribe(Event.beginAdvanceSegmentTopic(open.getShardTag()), (body: any) => begins.push(body.advanceStamp))
+      mill.resendOpenSegment({ nodeId: 'NDB2', shards: [(open.getShardTag() + 1) % 8] })
+      await settle()
+      expect(begins).to.deep.equal([])
+      mill.resendOpenSegment({ nodeId: 'NDB1', shards: [open.getShardTag()] })
+      mill.resendOpenSegment({ nodeId: 'NDB0' }) // an older storage node does not say
+      await settle()
+      expect(begins).to.deep.equal([open.getAdvanceStamp(), open.getAdvanceStamp()])
+    })
+
+    it('6.1 an open segment above the synthetic stamp is kept and takes the fencing LEAVEs', async () => {
+      joinClient(appRealm)
+      const open = mill.getSegment()
+      accept('SYNC1', 500, 500)
+      await settle()
+      expect(mill.getSegment()).to.equal(open)
+      expect(open.getAllActors().map(actor => (actor as SessionEventActor).kind)).to.deep.equal(['join', 'leave'])
+      expect(clientSids()).to.deep.equal([])
     })
 
     it('6.1 the same synthetic stamp fences only once, so sessions that joined after it stay', async () => {

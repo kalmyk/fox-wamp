@@ -128,10 +128,21 @@ export type SessionSnapshotResult = {
   // Highest stamp the entry has seen resolved; sync keeps pending items of newer stamps.
   resolvedStamp: number
   sessions: SessionSnapshotItem[]
+  // Session events of segments not resolved yet, in segment order, so a sync node that missed
+  // their bodies (its link to the entry was down when they were sent) still has them pending.
+  // Absent from older entries.
+  pending?: SessionSnapshotPendingItem[]
+}
+
+export type SessionSnapshotPendingItem = SessionSnapshotItem & {
+  kind: SessionEventKind
+  advanceStamp: number
 }
 
 export type BODY_STORAGE_NODE_CONNECTED = {
   nodeId: string
+  // Shards the node stores; absent from older storage nodes.
+  shards?: number[]
 }
 
 export type HistoryFetchRequest = {

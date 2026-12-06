@@ -3,7 +3,9 @@
 //
 // - linkOpened: the socket to the entry is up (listenEntry ran). The timer keeps running until
 //   the session snapshot succeeds, since only then does sync know the entry's sessions again.
-// - linkConfirmed: the snapshot succeeded. Cancels the timer and clears the lost flag.
+// - linkConfirmed: the snapshot succeeded. Cancels the timer and clears the lost flag. Only a
+//   confirmed link counts as seeing the entry (refusesSynthetic): an open link whose snapshot
+//   has not succeeded yet, or failed, does not.
 // - linkClosed: the socket closed. Starts the grace timer, unless detection is off (graceMs 0),
 //   a timer already runs, or the entry is already lost.
 // - on expiry the entry is lost and onExpire runs. rearm() starts another grace period while
@@ -21,6 +23,7 @@ const realTimers: DetectorTimers = {
 
 type LinkState = {
   open: boolean
+  confirmed: boolean
   timer: any
   lost: boolean
 }
@@ -39,12 +42,15 @@ export class LostEntryDetector {
   }
 
   linkOpened (entryId: string): void {
-    this.getLink(entryId).open = true
+    const link = this.getLink(entryId)
+    link.open = true
+    link.confirmed = false
   }
 
   linkConfirmed (entryId: string): void {
     const link = this.getLink(entryId)
     link.open = true
+    link.confirmed = true
     link.lost = false
     this.stopTimer(link)
   }
@@ -52,6 +58,7 @@ export class LostEntryDetector {
   linkClosed (entryId: string): void {
     const link = this.getLink(entryId)
     link.open = false
+    link.confirmed = false
     if (!link.lost) {
       this.startTimer(entryId, link)
     }
@@ -79,7 +86,7 @@ export class LostEntryDetector {
     if (!link) {
       return false
     }
-    return link.open && !this.isTimerRunning(entryId) && !link.lost
+    return link.open && link.confirmed && !link.lost
   }
 
   stopAll (): void {
@@ -91,7 +98,7 @@ export class LostEntryDetector {
   private getLink (entryId: string): LinkState {
     let link = this.links.get(entryId)
     if (!link) {
-      link = { open: false, timer: null, lost: false }
+      link = { open: false, confirmed: false, timer: null, lost: false }
       this.links.set(entryId, link)
     }
     return link

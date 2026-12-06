@@ -99,7 +99,13 @@ export function startEntryNode (options: EntryNodeOptions): EntryNodeHandle {
 export type SyncNodeOptions = LinkOptions & {
   nodeId: string
   config: Config
+  // Delay before a failed session snapshot of an entry is requested again.
+  snapshotRetryDelay?: number
+  // How long a session snapshot request may take before it is retried.
+  snapshotTimeout?: number
 }
+
+const SNAPSHOT_RETRY_DELAY_MS = 1000
 
 export type SyncNodeHandle = {
   router: Router
@@ -111,7 +117,8 @@ export type SyncNodeHandle = {
   peerLinks: Map<string, HyperNetClient>
   // Resolves once every outbound link completed its first setup.
   attached: Promise<void>
-  close (): void
+  // Resolves once the port is free again.
+  close (): Promise<void>
 }
 
 export async function startSyncNode (options: SyncNodeOptions): Promise<SyncNodeHandle> {
@@ -126,6 +133,7 @@ export async function startSyncNode (options: SyncNodeOptions): Promise<SyncNode
 
   const stageOne = new StageOneTask(sysRealm, nodeId, config.getSyncQuorum(), Object.keys(syncNodes), {
     sessionLeaveGraceMs: config.getSessionLeaveGraceMs(nodeId),
+    snapshotTimeoutMs: options.snapshotTimeout,
   })
   const prefixTimer = stageOne.startActualizePrefixTimer()
 
@@ -150,17 +158,47 @@ export async function startSyncNode (options: SyncNodeOptions): Promise<SyncNode
   }
 
   const entryLinks: Map<string, HyperNetClient> = new Map()
+  const refreshTimers: Map<string, ReturnType<typeof setTimeout>> = new Map()
+  // Bumped on every close of a link (and on close()): a snapshot request still in flight from
+  // before does not schedule a retry for a connection that is gone.
+  const linkGeneration: Map<string, number> = new Map()
+  let stopped = false
+  const stopRefresh = (entryId: string) => {
+    clearTimeout(refreshTimers.get(entryId))
+    refreshTimers.delete(entryId)
+  }
   const entryNodes = config.getEntryNodes() || {}
   for (const entryId of Object.keys(entryNodes)) {
     const entryConf = entryNodes[entryId]
     const client = new HyperNetClient({ host: entryConf.host, port: Number(entryConf.port), reconnectDelay: options.reconnectDelay })
+    linkGeneration.set(entryId, 0)
+    // Until a snapshot succeeds the link does not count as seeing the entry, so a failed one is
+    // retried for as long as the link stays open.
+    const refresh = async (): Promise<void> => {
+      const generation = linkGeneration.get(entryId)
+      if (await stageOne.refreshSessions(client, entryId)) {
+        return
+      }
+      if (stopped || generation !== linkGeneration.get(entryId)) {
+        return
+      }
+      stopRefresh(entryId)
+      refreshTimers.set(entryId, setTimeout(() => {
+        refreshTimers.delete(entryId)
+        refresh().catch(() => {})
+      }, options.snapshotRetryDelay ?? SNAPSHOT_RETRY_DELAY_MS))
+    }
     attached.push(onEveryOpen(client, async () => {
       await client.login({ realm: INTRA_REALM_NAME })
       console.log('login successful', entryId, entryConf.host, entryConf.port)
       await stageOne.listenEntry(client, entryId)
-      await stageOne.refreshSessions(client, entryId)
+      await refresh()
     }))
-    client.onclose(() => stageOne.entryLinkClosed(entryId))
+    client.onclose(() => {
+      linkGeneration.set(entryId, linkGeneration.get(entryId)! + 1)
+      stopRefresh(entryId)
+      stageOne.entryLinkClosed(entryId)
+    })
     client.connect().catch(() => {})
     entryLinks.set(entryId, client)
   }
@@ -174,15 +212,20 @@ export async function startSyncNode (options: SyncNodeOptions): Promise<SyncNode
     peerLinks,
     attached: Promise.all(attached).then(() => undefined),
     close () {
+      stopped = true
       clearInterval(prefixTimer)
+      for (const entryId of Array.from(refreshTimers.keys())) {
+        stopRefresh(entryId)
+      }
       stageOne.getLostEntryDetector().stopAll()
       for (const link of [...entryLinks.values(), ...peerLinks.values()]) {
         link.close()
       }
-      server.close()
+      const closed = new Promise<void>(resolve => server.close(() => resolve()))
       for (const socket of sockets) {
         socket.destroy()
       }
+      return closed
     },
   }
 }

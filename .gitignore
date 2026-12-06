@@ -10,3 +10,4 @@ dbfiles/*
 supervisor/*.db
 supervisor/supervisord.pid
 .vscode/launch.json
+.claude/*

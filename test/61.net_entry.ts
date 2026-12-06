@@ -203,6 +203,8 @@ describe('61.net-entry', function () {
       expect(newStamp).to.be.greaterThan(oldStamp)
       expect(syncBodies.map(([, b]) => b.advanceStamp)).to.deep.equal([oldStamp, newStamp])
       expect(syncBodies[1][1].sid).to.equal(client.session().getSid())
+      // storage buffers bodies by stamp: the JOIN history body goes out again under the new one
+      expect(keep.map(e => [e.advanceId.segment, e.advanceId.offset])).to.deep.equal([[oldStamp, 1], [newStamp, 1]])
     })
 
     it('2.2 live dispatch never delivers session events to subscribers', async () => {
@@ -241,10 +243,12 @@ describe('61.net-entry', function () {
       expect(snapshot.sessions).to.deep.equal([])
       const joinStamp = netEngineMill.getRecentAdvanceSegment()
       expect(snapshot.resolvedStamp).to.be.lessThan(joinStamp)
+      expect(snapshot.pending).to.deep.equal([{ kind: 'join', realm: 'app', sid, advanceStamp: joinStamp }],
+        'the unresolved JOIN goes along, for a sync node that missed its body')
 
       resolveCurrentSegment('seg1')
       snapshot = await callSnapshot()
-      expect(snapshot).to.deep.equal({ entryId: 'E1', resolvedStamp: joinStamp, sessions: [{ realm: 'app', sid }] })
+      expect(snapshot).to.deep.equal({ entryId: 'E1', resolvedStamp: joinStamp, sessions: [{ realm: 'app', sid }], pending: [] })
 
       await appRealm.leaveSession(client.session())
       snapshot = await callSnapshot()
@@ -267,6 +271,7 @@ describe('61.net-entry', function () {
       netEngineMill.advance_segment_resolved({ advanceOwner: 'E1', advanceStamp: leaveStamp, segment: 'seg2' })
       let snapshot = netEngineMill.getSessionSnapshot()
       expect(snapshot.resolvedStamp).to.be.lessThan(joinStamp, 'the JOIN segment is still open')
+      expect(snapshot.pending).to.deep.equal([], 'a JOIN whose LEAVE already resolved is not listed')
       netEngineMill.advance_segment_resolved({ advanceOwner: 'E1', advanceStamp: joinStamp, segment: 'seg1' })
       snapshot = netEngineMill.getSessionSnapshot()
       expect(snapshot.sessions).to.deep.equal([])
