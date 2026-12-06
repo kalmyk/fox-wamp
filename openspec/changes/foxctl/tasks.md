@@ -95,11 +95,11 @@
 
 ## 9. Verification (existing commands)
 
-- [ ] 8.1 Integration test: `foxctl schema add` registers a schema; `foxctl schema list` returns it.
-- [ ] 8.2 Integration test: `foxctl kv list` on an empty realm returns an empty table.
-- [ ] 8.3 Integration test: `foxctl kv activate` returns `refreshing` immediately; subsequent `kv list` eventually shows `online`.
-- [ ] 8.4 Integration test: `foxctl kv activate --wait` blocks until `online`, exits 0.
-- [ ] 8.5 Integration test: `foxctl kv reset` returns projection to `inactive`, clears `current_position`.
-- [ ] 8.6 Integration test: `--json` flag produces valid, parseable JSON for `kv list` and `schema list`.
-- [ ] 8.7 Error case: unknown realm → descriptive error on stderr, exit 1.
-- [ ] 8.8 Error case: server not running → connection error message on stderr, exit 1.
+- [x] 8.1 Integration test: `foxctl schema add` registers a schema; `foxctl schema list` returns it. — Done: `test/92.foxctl.ts` 8.1 (plus 8.1a–8.1c).
+- [x] 8.2 Integration test: `foxctl kv list` on an empty realm returns an empty table. — Done: `test/92.foxctl.ts` 8.2.
+- [x] 8.3 Integration test: `foxctl kv activate` returns `refreshing` immediately; subsequent `kv list` eventually shows `online`. — Done: `test/92.foxctl.ts` 8.3.
+- [x] 8.4 Integration test: `foxctl kv activate --wait` blocks until `online`, exits 0. — Done: `test/92.foxctl.ts` 8.4.
+- [x] 8.5 Integration test: `foxctl kv reset` returns projection to `inactive`, clears `current_position`. — Done: `test/92.foxctl.ts` 8.5, which now also checks that `currentPosition` is set after activation and null after the reset.
+- [x] 8.6 Integration test: `--json` flag produces valid, parseable JSON for `kv list` and `schema list`. — Done: `test/92.foxctl.ts` 8.6.
+- [x] 8.7 Error case: unknown realm → descriptive error on stderr, exit 1. — Done through `configured-realms`: a cluster config can list its realms, and a KV node then refuses any other realm; `foxctl` prints `no such realm: <name>` and exits 1 (`test/92.foxctl.ts` 8.7). The single-process routers create realms on demand by design, so there a realm is never unknown.
+- [x] 8.8 Error case: server not running → connection error message on stderr, exit 1. — Done: `test/92.foxctl.ts` 8.8.

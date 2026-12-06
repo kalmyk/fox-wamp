@@ -11,6 +11,7 @@ import EventEmitter from 'events'
 
 export { TOTAL_SHARDS_COUNT }
 export const INIT_ADVANCE_SEGMENTS_COMPLETED = 'init-advance-segments-completed'
+export const INIT_HANDSHAKE_TIMEOUT_MS = 30000
 
 // History record of a session joining or leaving a realm of this entry (session-lifecycle-events
 // D1). It rides the entry's current segment like a client publish, so it gets an advance id and
@@ -176,6 +177,10 @@ export class NetEngineMill extends EventEmitter {
   private lastShard: number = 0
   private initReceived: Map<string, number> = new Map() // sync node -> lastSeenAdvanceId
   private initReceivedDone: boolean = false
+  // The stamp the entry continues from, once a quorum of sync nodes accepted it.
+  private initCompletedStamp: number | undefined
+  // The application realms each sync node reported in INIT_ENTRY_ACCEPTED (configured-realms).
+  private reportedRealms: Map<string, string[]> = new Map()
   private netSubStatusFactory: NetSubStatusFactory
   private realmBuffers: Map<string, SharedSegmentBuffer> = new Map()
   private seenDispatchedEvents: SeenEventWindow = new SeenEventWindow()
@@ -374,13 +379,66 @@ export class NetEngineMill extends EventEmitter {
       const closed = this.disconnectAllClientSessions()
       console.warn(`entry ${this.router.getId()} was declared lost (synthetic segment ${syntheticStamp}, reported by ${data.syncNodeId}): disconnected ${closed} sessions`)
     }
+    if (data.realms) {
+      this.applyReportedRealms(data.syncNodeId, data.realms)
+    }
     this.initReceived.set(data.syncNodeId, data.lastSeenAdvanceId)
     if (!this.initReceivedDone && this.initReceived.size >= this.configQuorum) {
       this.initReceivedDone = true
       const maxReceivedId = this.computeMaxId(this.initReceived)
       this.recentAdvanceStamp = Math.max(this.recentAdvanceStamp, maxReceivedId)
+      this.initCompletedStamp = this.recentAdvanceStamp
       this.emit(INIT_ADVANCE_SEGMENTS_COMPLETED, this.recentAdvanceStamp)
     }
+  }
+
+  // The entry has no config of its own and serves the union of the realm lists its sync nodes
+  // report, each node's latest list counting. A realm added to the cluster config is served as
+  // soon as one sync node with the new config reconnects; one removed stops being opened once
+  // every sync node dropped it (a realm already open stays served). Lists that differ point at
+  // sync nodes with different configs, so that is logged.
+  private applyReportedRealms (syncNodeId: string, realms: string[]) {
+    this.reportedRealms.set(syncNodeId, [...realms].sort())
+    const lists = Array.from(this.reportedRealms.values())
+    const union = Array.from(new Set(lists.flat())).sort()
+    if (lists.some(list => list.join(',') !== union.join(','))) {
+      const bySync = Array.from(this.reportedRealms.entries()).map(([id, list]) => `${id}: [${list.join(', ')}]`).join('; ')
+      console.warn(`entry ${this.router.getId()}: sync nodes report different realm lists (${bySync}), serving their union`)
+    }
+    this.router.setAllowedRealms([...union, INTRA_REALM_NAME])
+  }
+
+  getServedRealms (): string[] {
+    return Array.from(new Set(Array.from(this.reportedRealms.values()).flat())).sort()
+  }
+
+  isInitialized (): boolean {
+    return this.initReceivedDone
+  }
+
+  // Resolves with the stamp the entry continues from once a quorum of sync nodes sent
+  // INIT_ENTRY_ACCEPTED (at once if that already happened). Rejects when the quorum is not
+  // reached within timeoutMs; the entry keeps listening, so a quorum reached later still emits
+  // INIT_ADVANCE_SEGMENTS_COMPLETED, and the caller decides whether to keep waiting or abort.
+  initHandshake (timeoutMs: number = INIT_HANDSHAKE_TIMEOUT_MS): Promise<number> {
+    if (this.initCompletedStamp !== undefined) {
+      return Promise.resolve(this.initCompletedStamp)
+    }
+    return new Promise<number>((resolve, reject) => {
+      const onCompleted = (stamp: number) => {
+        clearTimeout(timer)
+        resolve(stamp)
+      }
+      const timer = setTimeout(() => {
+        this.off(INIT_ADVANCE_SEGMENTS_COMPLETED, onCompleted)
+        const heard = Array.from(this.initReceived.keys())
+        const message = `entry ${this.router.getId()}: init handshake reached ${heard.length} of ${this.configQuorum} sync nodes in ${timeoutMs} ms` +
+          (heard.length > 0 ? ` (heard from ${heard.join(', ')})` : '')
+        console.error(message)
+        reject(new Error(message))
+      }, timeoutMs)
+      this.once(INIT_ADVANCE_SEGMENTS_COMPLETED, onCompleted)
+    })
   }
 
   // A segment of this entry whose stamp is not above the committed synthetic one can never

@@ -136,7 +136,15 @@ export class MqttGate extends BaseGate {
   }
 
   async joinRealm(ctx: MqttSocketWriterContext, session: Session, message: any): Promise<void> {
-    const realm = await this.getRouter().getRealm(session.realmName!);
+    let realm;
+    try {
+      realm = await this.getRouter().getRealm(session.realmName!);
+    } catch (err: any) {
+      // not among the configured realms, or an invalid name
+      console.log('mqtt-gate: realm refused', JSON.stringify(session.realmName), err && err.message);
+      ctx.mqttConnack(CONNACK_RETURN_NOT_AUTHORIZED, false);
+      return;
+    }
     realm.joinSession(session);
     if (message.will) {
       const willCmd = this.makePublishCmd(ctx, message.will);
@@ -163,7 +171,8 @@ export class MqttGate extends BaseGate {
   connect(ctx: MqttSocketWriterContext, session: Session, message: any): void {
     let result: RegExpMatchArray | null = null;
     if (typeof message.username === 'string') {
-      result = message.username.match(/(.*)@([a-zA-Z0-9-]*)$/i);
+      // user@realm; the realm is checked by Router.getRealm(), which allows [a-z0-9_]
+      result = message.username.match(/(.*)@([a-zA-Z0-9_-]*)$/i);
     }
     session.secureDetails = {};
     if (result) {

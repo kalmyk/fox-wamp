@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Entry Node Handshake Protocol (Passive)
 The Entry node MUST wait for a synchronization handshake from Sync nodes upon startup to synchronize its state before serving client requests.
 
@@ -5,7 +7,7 @@ The Entry node MUST wait for a synchronization handshake from Sync nodes upon st
 - **WHEN** the Entry node starts up
 - **THEN** it SHALL start its FOX server to listen for internal cluster connections.
 - **AND** it SHALL subscribe to `INIT_ENTRY_ACCEPTED.<myNodeId>` to receive synchronization context from connecting nodes.
- - **IMPLEMENTATION NOTE:** The code waits in `NetEngineMill.initHandshake(syncQuorum, timeoutMs)` which resolves once quorum is met via passive `INIT_ENTRY_ACCEPTED` messages.
+ - **IMPLEMENTATION NOTE:** The code waits in `NetEngineMill.initHandshake(timeoutMs)` (the quorum is the mill's configured `syncQuorum`) which resolves once quorum is met via passive `INIT_ENTRY_ACCEPTED` messages.
 
 ### Requirement: Cluster Node Handshake Initiation
 Sync nodes MUST initiate a handshake upon connecting to an Entry node to provide synchronization context.

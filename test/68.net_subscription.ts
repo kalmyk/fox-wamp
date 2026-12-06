@@ -403,6 +403,34 @@ describe('68.net_subscription', function () {
       expect(result).to.deep.equal({ done: true })
       expect(progresses.flatMap(p => p.events).map(e => e.eventId)).to.deep.equal(['seg1a1'])
     })
+
+    it('2.7 the per-shard RPC registered through the storage session goes away when that session closes', async () => {
+      const db = await sqlite.open({ filename: ':memory:', driver: sqlite3.Database })
+      const dbFactory = new DbFactory('/tmp/fox-test-dbs/')
+      dbFactory.setMainDb(db)
+
+      const storageRouter = new Router()
+      storageRouter.setId('NDB1')
+      const storage = new EventStorageTask(await storageRouter.getRealm('sys'), dbFactory, { shards: [0] }, 'NDB1')
+
+      const entryRouter = new Router()
+      entryRouter.setId('E1')
+      const netEngineMill = new NetEngineMill(entryRouter, 1)
+      const entrySysRealm = await entryRouter.getRealm('sys')
+      const clientIntoEntry = new MemServer(new FoxGate(entryRouter)).createClient(entrySysRealm)
+
+      await storage.listenEntry(clientIntoEntry, 'E1')
+      const fetch = () => netEngineMill.getSysApi().callrpc(Event.historyFetchTopic(0), { realm: 'myapp', afterEventId: null })
+      expect(await fetch()).to.deep.equal({ done: true })
+
+      // the storage node's link to the entry drops
+      entryRouter.removeSession(clientIntoEntry.session())
+      await new Promise(resolve => setTimeout(resolve, 20))
+
+      const err = await fetch().then(() => null, (e: any) => e)
+      expect(err, 'no registration is left behind').to.not.equal(null)
+      expect(err.code).to.equal(errorCodes.ERROR_NO_SUCH_PROCEDURE)
+    })
   })
 
   // ─── Regression: zero storage nodes connected anywhere ─────────────────────

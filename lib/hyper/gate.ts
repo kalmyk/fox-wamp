@@ -176,12 +176,16 @@ handlers.LOGIN = function (ctx, session, message) {
   session.secureDetails = message.data;
 
   const joinRealm = () => {
-    this.getRouter().getRealm(realmName, (realm) => {
+    this.getRouter().getRealm(realmName).then((realm) => {
       realm.joinSession(session);
       ctx.foxSend({
         id: message.id,
         rsp: RESULT_OK
       });
+    }, (err: any) => {
+      // not among the configured realms, or an invalid name
+      console.log('hyper-gate: realm refused', JSON.stringify(realmName), err && err.message);
+      ctx.sendError({ id: message.id }, errorCodes.ERROR_NO_SUCH_REALM, 'no such realm: ' + realmName);
     });
   };
 

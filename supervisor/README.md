@@ -16,6 +16,9 @@ masterfree band queue work
 $ supervisord -c ./masterfree.supervisord.ini
 ```
 
+## realms
+`config.json`'s `realms` (required) lists the application realms the cluster serves; a sync or KV node without it does not start. Entry nodes and KV nodes refuse a login to any other realm instead of creating it, so a misspelled realm fails at once: WAMP clients get `ABORT` with `wamp.error.no_such_realm`, MQTT clients `CONNACK` return code 5, and `foxctl` prints the error and exits 1. The intra-cluster `sys` realm is always served and must not be listed. Entries have no config file: each sync node sends them the list in `INIT_ENTRY_ACCEPTED`, so a sync node without it does not start either, and an entry serves the union of the lists its sync nodes report. The single-process routers (`bin/basic.ts`, `bin/singledb.ts`) have no such list.
+
 ## kv node
 The KV node hosts persistent KV projections and their admin API. It is not part of `masterfree.supervisord.ini`; start one per `dbNodes` entry of `config.json`:
 ```shell

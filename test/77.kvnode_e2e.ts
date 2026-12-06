@@ -40,7 +40,8 @@ function makeConfig (entryPort: number, kvPort: number, storage: string[] = ['*:
   const config = new Config()
   ;(config as any).config = {
     entryNodes: { E1: { host: '127.0.0.1', port: String(entryPort) } },
-    dbNodes: { KV1: { host: '127.0.0.1', port: String(kvPort), storage } }
+    dbNodes: { KV1: { host: '127.0.0.1', port: String(kvPort), storage } },
+    realms: ['myapp'],
   }
   return config
 }

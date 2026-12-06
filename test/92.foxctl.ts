@@ -16,6 +16,8 @@ import { StorageRegistry } from '../lib/sqlite/storage_registry'
 import { AdminEvent } from '../lib/masterfree/hyper.h'
 import { HyperClient } from '../lib/hyper/client'
 import { BaseRealm } from '../lib/realm'
+import { Config } from '../lib/masterfree/config'
+import { startKvNode } from '../lib/masterfree/kvnode'
 
 const TEST_PORT = 19735
 const REALM = 'testrealm'
@@ -221,21 +223,24 @@ describe('92.foxctl', function (this: any) {
     expect(out.stdout + out.stderr).to.include('online')
   })
 
-  it('8.5 kv reset returns projection to inactive', async () => {
+  it('8.5 kv reset returns projection to inactive and clears current_position', async () => {
     const schemaResult: any = await api.callrpc(AdminEvent.SCHEMA_ADD, {
       label: 'customer', urlPattern: 'customer.*', schema: CUSTOMER_SCHEMA
     })
     const registry = new StorageRegistry(db, REALM, router.getMakeId())
     await registry.register({ name: 'cust-reset', uriPattern: 'customer.*', schemaId: schemaResult.schemaId })
+    await api.publish('customer.c1', { id: 'c1', name: 'Ann' }, { acknowledge: true })
     await ctl('kv', 'activate', 'cust-reset', '--wait')
+    const projection = async () => parseJsonOutput((await ctl('--json', 'kv', 'list')).stdout)
+      .find((s: any) => s.name === 'cust-reset')
+    expect((await projection())?.currentPosition, 'activation consumed the event').to.be.a('string')
 
     const resetOut = await ctl('kv', 'reset', 'cust-reset')
     expect(resetOut.status, resetOut.stderr).to.equal(0)
 
-    const listOut = await ctl('--json', 'kv', 'list')
-    const storages = parseJsonOutput(listOut.stdout)
-    const proj = storages.find((s: any) => s.name === 'cust-reset')
+    const proj = await projection()
     expect(proj?.status).to.equal('inactive')
+    expect(proj?.currentPosition).to.equal(null)
   })
 
   it('8.6 --json produces valid JSON for kv list and schema list', async () => {
@@ -259,6 +264,28 @@ describe('92.foxctl', function (this: any) {
     const out = await ctlRaw(['kv', 'list'], ['--port', String(TEST_PORT)])
     expect(out.status).to.equal(1)
     expect(out.stderr).to.include('--realm')
+  })
+
+  it('8.7 unknown realm on a KV node whose config lists its realms → error on stderr, exit 1', async () => {
+    const kvPort = TEST_PORT + 2
+    const config = new Config()
+    ;(config as any).config = {
+      realms: ['myapp'],
+      dbNodes: { KV1: { host: '127.0.0.1', port: String(kvPort), storage: ['*:#'] } },
+    }
+    const node = await startKvNode({ nodeId: 'KV1', dbFile: ':memory:', config })
+    try {
+      await new Promise<void>(resolve => node.server.listening ? resolve() : node.server.once('listening', () => resolve()))
+      const typo = await ctlRaw(['kv', 'list'], ['--port', String(kvPort), '--realm', 'myap'])
+      expect(typo.status).to.equal(1)
+      expect(typo.stderr).to.include('no such realm: myap')
+      expect(node.router.findRealm('myap')).to.equal(undefined)
+
+      const listed = await ctlRaw(['kv', 'list'], ['--port', String(kvPort), '--realm', 'myapp'])
+      expect(listed.status, listed.stderr).to.equal(0)
+    } finally {
+      node.close()
+    }
   })
 
   it('8.8 server not running → connection error on stderr, exit 1', async () => {

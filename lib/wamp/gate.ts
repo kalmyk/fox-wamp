@@ -157,13 +157,13 @@ export class WampGate extends BaseGate {
     session.realmName = realmName;
     session.secureDetails = details;
     if (!this.isAuthRequired(session)) {
-      this.getRouter().getRealm(realmName, (realm: any) => {
+      this.getRouter().getRealm(realmName).then((realm: any) => {
         session.setAuthMethod('anonymous');
         realm.joinSession(session);
         let welcomeInfo = this.makeRealmDetails(session.realmName!);
         welcomeInfo.authmethod = session.getAuthMethod();
         this.sendWelcome(ctx, session.sessionId, welcomeInfo);
-      });
+      }, (err: any) => this.refuseRealm(ctx, realmName, err));
       return;
     }
 
@@ -195,13 +195,13 @@ export class WampGate extends BaseGate {
         this.sendAbort(ctx, 'wamp.error.authentication_failed');
       } else {
         session.setUserDetails(userDetails);
-        this.getRouter().getRealm(session.realmName!, (realm: any) => {
+        this.getRouter().getRealm(session.realmName!).then((realm: any) => {
           realm.joinSession(session);
           let welcomeInfo = this.makeRealmDetails(session.realmName!);
           welcomeInfo.authid = session.secureDetails.authid;
           welcomeInfo.authmethod = session.authmethod;
           this.sendWelcome(ctx, session.sessionId, welcomeInfo);
-        });
+        }, (err: any) => this.refuseRealm(ctx, session.realmName!, err));
       }
     });
   }
@@ -246,6 +246,12 @@ export class WampGate extends BaseGate {
     ctx.wampSend(msg, () => {
       ctx.wampClose(1000, 'Server closed WAMP session');
     });
+  }
+
+  // The realm could not be opened: not among the configured realms, or an invalid name.
+  private refuseRealm(ctx: WampSocketWriterContext, realmName: string, err: any): void {
+    console.log('wamp-gate: realm refused', JSON.stringify(realmName), err && err.message);
+    this.sendAbort(ctx, errorCodes.ERROR_NO_SUCH_REALM as string);
   }
 
   public sendAbort(ctx: WampSocketWriterContext, reason: string): void { // auth failed

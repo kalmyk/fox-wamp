@@ -105,6 +105,9 @@ export type BODY_INIT_ENTRY_ACCEPTED = {
   // lastSeenAdvanceId cannot serve as the fencing signal: a proposer also raises it for a
   // synthetic draft that never resolves (session-lifecycle-events D7).
   syntheticResolvedStamp?: number
+  // The application realms of the cluster, from this sync node's config (configured-realms).
+  // Entry nodes have no config of their own: they serve the realms their sync nodes report.
+  realms?: string[]
 }
 
 // Body of SESSION_JOIN / SESSION_LEAVE, both on the sync link and as the data of the

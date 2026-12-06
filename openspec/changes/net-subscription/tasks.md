@@ -15,7 +15,7 @@
 - [x] 2.4 On each segment boundary: call `opt.progress({ events: batch, lastEventId: batch[batch.length-1].eventId })` and reset the batch
 - [x] 2.5 After iteration: flush any remaining batch via `opt.progress`, then return `{ done: true }`
 - [x] 2.6 Map each `event_history` row to `HistoryEvent` shape: `{ eventId: row.id, shardTag: row.shard, uri: row.uri, data: unSerializeData(row.body), opt: row.opt }` (`unSerializeData` reverses the `p64` base64 wrapping applied when the event was originally saved)
-- [ ] 2.7 Registration-cleanup-on-disconnect was confirmed generically during design review (`lib/session.ts:105-110`, cited in design.md) but is not covered by a dedicated disconnect test here — `test/68.net_subscription.ts`'s 7.9 test covers connect/reachability, not teardown
+- [x] 2.7 Registration-cleanup-on-disconnect was confirmed generically during design review (`lib/session.ts:105-110`, cited in design.md) but is not covered by a dedicated disconnect test here — `test/68.net_subscription.ts`'s 7.9 test covers connect/reachability, not teardown. — Done: `test/68.net_subscription.ts` 2.7 removes the storage node's session from the entry and checks that the per-shard RPC then answers `ERROR_NO_SUCH_PROCEDURE`.
 
 ## 3. Storage Node: Connection Announcement
 

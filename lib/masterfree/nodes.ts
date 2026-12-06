@@ -69,6 +69,9 @@ export type EntryNodeHandle = {
 export function startEntryNode (options: EntryNodeOptions): EntryNodeHandle {
   const router = new Router()
   router.setId(options.nodeId)
+  // An entry has no config of its own: until its sync nodes report the cluster's realms in
+  // INIT_ENTRY_ACCEPTED (NetEngineMill), only the intra-cluster realm can be opened.
+  router.setAllowedRealms([INTRA_REALM_NAME])
   const mill = new NetEngineMill(router, options.quorum)
   router.createRealm = (): BaseRealm => new BaseRealm(router, new NetEngine(mill))
 
@@ -125,6 +128,8 @@ export async function startSyncNode (options: SyncNodeOptions): Promise<SyncNode
   const { nodeId, config } = options
   const nodeConf = config.getSyncById(nodeId)
   const syncNodes = config.getSyncNodes()
+  // required, and sent to every entry: a config without a valid list stops the node here
+  const realms = config.getRealms()
 
   const router = new Router()
   router.setId(nodeId)
@@ -134,6 +139,7 @@ export async function startSyncNode (options: SyncNodeOptions): Promise<SyncNode
   const stageOne = new StageOneTask(sysRealm, nodeId, config.getSyncQuorum(), Object.keys(syncNodes), {
     sessionLeaveGraceMs: config.getSessionLeaveGraceMs(nodeId),
     snapshotTimeoutMs: options.snapshotTimeout,
+    realms,
   })
   const prefixTimer = stageOne.startActualizePrefixTimer()
 

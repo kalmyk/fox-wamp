@@ -116,6 +116,7 @@ describe('79.session_lifecycle_e2e', function (this: Mocha.Suite) {
       eventNodes,
       syncQuorum: 2,
       sessionLeaveGraceMs: GRACE_MS,
+      realms: ['app'],
     }
     return config
   }

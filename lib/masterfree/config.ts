@@ -1,6 +1,8 @@
 import { promises as fsp } from 'fs'
 import { TOTAL_SHARDS_COUNT } from './netengine'
 import { defaultParse, match } from '../topic_pattern'
+import { validateRealmName } from '../router'
+import { INTRA_REALM_NAME } from './hyper.h'
 
 // A dbNodes.<id>.storage entry is "<realm>:<key-pattern>", split on the first ':'.
 // realm is matched exact-or-'*'; key-pattern is parsed/matched with the same
@@ -70,6 +72,43 @@ export class Config {
       throw Error(`sessionLeaveGraceMs must be a non-negative number, got ${value}`)
     }
     return value
+  }
+
+  // The application realms the cluster serves (configured-realms); required. Entry and KV nodes
+  // refuse a login to any other realm. The intra-cluster `sys` realm is always served and is
+  // not listed here.
+  getRealms (): string[] {
+    const realms = this.config.realms
+    if (realms === undefined || realms === null) {
+      throw Error('realms is required: list the application realms the cluster serves, e.g. "realms": ["myapp"]')
+    }
+    if (!Array.isArray(realms)) {
+      throw Error(`realms must be an array of realm names, got ${JSON.stringify(realms)}`)
+    }
+    if (realms.length === 0) {
+      throw Error('realms must list at least one realm')
+    }
+    const seen = new Set<string>()
+    for (const name of realms) {
+      try {
+        validateRealmName(name)
+      } catch (err: any) {
+        throw Error(`realms: invalid realm name ${JSON.stringify(name)}: ${err.message}`)
+      }
+      if (name === INTRA_REALM_NAME) {
+        throw Error(`realms: "${INTRA_REALM_NAME}" is the intra-cluster realm, always served; do not list it`)
+      }
+      if (seen.has(name)) {
+        throw Error(`realms: "${name}" is listed twice`)
+      }
+      seen.add(name)
+    }
+    return realms
+  }
+
+  // The list to give Router.setAllowedRealms(): the configured realms plus `sys`.
+  getAllowedRealms (): string[] {
+    return [...this.getRealms(), INTRA_REALM_NAME]
   }
 
   getSyncQuorum () {

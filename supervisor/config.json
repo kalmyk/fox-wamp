@@ -1,6 +1,7 @@
 {
     "syncQuorum": 2,
     "storageQuorum": 2,
+    "realms": ["myapp"],
     "entryNodes" : {
         "E1": { "host": "127.0.0.1", "port": "1735"},
         "E2": { "host": "127.0.0.1", "port": "1736"},

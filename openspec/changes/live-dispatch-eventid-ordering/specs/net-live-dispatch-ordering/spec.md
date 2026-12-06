@@ -42,6 +42,37 @@ Every `SEGMENT_COMMITTED` broadcast SHALL carry an `origin` field identifying th
 - **WHEN** a consumer that predates the `origin` field receives a `SEGMENT_COMMITTED` broadcast carrying it
 - **THEN** the consumer SHALL process the broadcast exactly as it did without the field
 
+### Requirement: Every storage node marks every resolved segment, in order
+
+Every storage node SHALL broadcast `SEGMENT_COMMITTED` for every segment its StageTwo resolves, whether or not it stores that segment's shard, with `events: []` when it holds no page for it. It SHALL broadcast these markers in the order it resolved the segments: a marker SHALL NOT be broadcast before the markers of every segment this node resolved earlier, including after their pages are saved.
+
+#### Scenario: A no-page marker waits for an earlier save
+
+- **GIVEN** a storage node is still saving the page of segment `"E050"`
+- **WHEN** it resolves segment `"E051"`, whose shard it does not store
+- **THEN** it SHALL broadcast the marker for `"E051"` with `events: []` only after the marker for `"E050"`
+
+#### Scenario: Every node marks a segment of any shard
+
+- **WHEN** a segment of a shard stored only by node A resolves on nodes A and B
+- **THEN** A SHALL broadcast the marker with the segment's events
+- **AND** B SHALL broadcast a marker for the same segment with `events: []`
+
+#### Scenario: Missing page is still reported
+
+- **WHEN** a segment resolves for a shard the storage node stores, but the node holds no page for it
+- **THEN** the node SHALL log an error, and SHALL broadcast the marker with `events: []`
+
+### Requirement: Storage node checks its marker order
+
+Each storage node SHALL check that every marker's segment id is strictly greater than the one it broadcast before. When it is not, the node SHALL log an error and SHALL still broadcast the marker.
+
+#### Scenario: Order check
+
+- **WHEN** a storage node is about to broadcast a marker whose segment id is not greater than its previous marker's
+- **THEN** it SHALL log an error with its node id, both segment ids and the segment's `advanceOwner:advanceStamp`
+- **AND** SHALL still broadcast the marker
+
 ### Requirement: History fetch supports an inclusive upper bound
 
 The per-shard history fetch request SHALL accept an optional `untilEventId`. When present, the responding storage node SHALL stream only events with `eventId` greater than `afterEventId` (when given) and less than or equal to `untilEventId`. When absent or `null`, the request SHALL behave exactly as it did before the field existed.

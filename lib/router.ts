@@ -3,10 +3,11 @@ import { Session } from './session'
 import { BaseRealm, BaseEngine } from './realm'
 import { REALM_CREATED, SESSION_TX, SESSION_RX, SESSION_ALERT, SESSION_DEBUG } from './messages'
 import * as tools from './tools'
+import { RealmError, errorCodes } from './realm_error'
 
 const validate_realm_regex = /^[a-z0-9_]+$/
 
-function validateRealmName(realmName: string): void {
+export function validateRealmName(realmName: string): void {
   if (!realmName) {
     throw new Error('Realm name is empty')
   }
@@ -20,6 +21,8 @@ function validateRealmName(realmName: string): void {
 
 export class Router extends EventEmitter {
   _realms: Map<string, BaseRealm>
+  // Realms that may be created on login; undefined: any valid name (see setAllowedRealms).
+  private allowedRealms: Set<string> | undefined
   _sessions: Map<string, Session>
   _id: string
 
@@ -128,6 +131,13 @@ export class Router extends EventEmitter {
     this.emit(REALM_CREATED, realm, realmName)
   }
 
+  // Limits the realms a login may create to the names given; undefined lifts the limit. Realms
+  // that already exist are always served. Set by the masterfree nodes from the cluster config
+  // (configured-realms); the single-process routers leave it unset.
+  setAllowedRealms(names: string[] | undefined): void {
+    this.allowedRealms = names ? new Set(names) : undefined
+  }
+
   findRealm(realmName: string): BaseRealm | undefined {
     return this._realms.get(realmName)
   }
@@ -141,6 +151,9 @@ export class Router extends EventEmitter {
       return realm
     } else {
       validateRealmName(realmName)
+      if (this.allowedRealms && !this.allowedRealms.has(realmName)) {
+        throw new RealmError(0, errorCodes.ERROR_NO_SUCH_REALM, 'no such realm: ' + realmName)
+      }
       const realm = this.createRealm(realmName)
       await this.initRealm(realmName, realm)
       if (typeof callback === 'function') {

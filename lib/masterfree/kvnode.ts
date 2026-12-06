@@ -43,6 +43,7 @@ export async function startKvNode (options: KvNodeOptions): Promise<KvNodeHandle
 
   const nodeConf = config.getDbNodeById(nodeId)
   config.validateStorageForNode(nodeId)
+  const allowedRealms = config.getAllowedRealms()
 
   const dbFactory = new DbFactory('')
   const db = await dbFactory.openMainDatabase(dbFile)
@@ -64,6 +65,7 @@ export async function startKvNode (options: KvNodeOptions): Promise<KvNodeHandle
     onProjectionOnline: (realmName, position) => wireSource.seedHighWater(realmName, position)
   })
   const router = new KvNodeRouter(nodeId, modKv, projectionListener, makeId)
+  router.setAllowedRealms(allowedRealms)
 
   const server = listenHyperNetServer(new FoxGate(router), { port: Number(nodeConf.port) })
   for (const link of links) {

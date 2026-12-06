@@ -42,6 +42,8 @@ export type StageOneOptions = {
   timers?: DetectorTimers
   // How long a session snapshot request to an entry may take before it counts as failed.
   snapshotTimeoutMs?: number
+  // The cluster's application realms, sent to every entry in INIT_ENTRY_ACCEPTED.
+  realms?: string[]
 }
 
 const SNAPSHOT_TIMEOUT_MS = 10000
@@ -85,6 +87,7 @@ export class StageOneTask {
   private syntheticProposals: Map<string, SyntheticProposal> = new Map()
   private syntheticResolved: Map<string, number> = new Map()
   private snapshotTimeoutMs: number
+  private realms: string[] | undefined
 
   constructor(sysRealm: BaseRealm, myId: string, syncQuorum: number, syncNodeIds: string[], options: StageOneOptions = {}) {
     this.realm = sysRealm
@@ -93,6 +96,7 @@ export class StageOneTask {
     this.syncNodeIds = syncNodeIds.filter((nodeId) => nodeId !== myId)
     this.makeId = new ProduceId((date: any) => keyDate(date))
     this.snapshotTimeoutMs = options.snapshotTimeoutMs ?? SNAPSHOT_TIMEOUT_MS
+    this.realms = options.realms
     this.lostEntryDetector = new LostEntryDetector(
       options.sessionLeaveGraceMs ?? 0,
       (entryId) => this.onEntryLost(entryId),
@@ -249,6 +253,9 @@ export class StageOneTask {
     const syntheticResolvedStamp = this.syntheticResolved.get(entryId)
     if (syntheticResolvedStamp !== undefined) {
       acceptBody.syntheticResolvedStamp = syntheticResolvedStamp
+    }
+    if (this.realms !== undefined) {
+      acceptBody.realms = this.realms
     }
     // Pipe the session bodies before INIT: an entry that fences itself on INIT (D7) emits
     // LEAVEs for the sessions it drops, and the snapshot that follows still lists them until

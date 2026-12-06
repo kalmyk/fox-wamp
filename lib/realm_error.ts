@@ -12,6 +12,7 @@ export const errorCodes = {
   ERROR_INVALID_URI             : 111,
   ERROR_INVALID_ARGUMENT        : 112,
   ERROR_OPTION_NOT_SUPPORTED    : 'wamp.error.option_not_supported',
+  ERROR_NO_SUCH_REALM           : 'wamp.error.no_such_realm',
   ERROR_CALLEE_FAILURE          : 'error.callee_failure'
 };
 
